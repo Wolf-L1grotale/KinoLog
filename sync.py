@@ -74,7 +74,7 @@ def restore_from_sync_zip(zip_bytes):
 
         for name in zipf.namelist():
             if name.startswith("covers/") and name.endswith(".jpg"):
-                cover_path = os.path.join(os.path.dirname(os.path.abspath(DATABASE_PATH)), name)
+                cover_path = os.path.join(os.path.dirname(os.path.abspath(DATABASE_PATH)), "static", name)
                 os.makedirs(os.path.dirname(cover_path), exist_ok=True)
                 with zipf.open(name) as src:
                     with open(cover_path, "wb") as dst:

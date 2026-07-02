@@ -1,5 +1,6 @@
 import dropbox
 import os
+import sys
 import zipfile
 import time
 from datetime import datetime
@@ -10,9 +11,20 @@ import dropbox_auth
 
 load_dotenv()
 
+def _resolve_static(subdir):
+    bundle_path = os.environ.get("KINOLOG_BUNDLE_PATH")
+    if bundle_path:
+        return Path(bundle_path) / subdir
+    if getattr(sys, 'frozen', False):
+        local = Path(os.getcwd()) / subdir
+        if local.exists():
+            return local
+        return Path(sys._MEIPASS) / subdir
+    return Path(subdir)
+
 DROPBOX_BACKUP_FOLDER = "/kinolog_backups"
 BACKUP_RETENTION_DAYS = 30
-COVERS_DIR = Path("static/covers")
+COVERS_DIR = _resolve_static("static/covers")
 
 
 async def _get_dropbox_client():

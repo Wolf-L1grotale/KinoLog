@@ -5,6 +5,7 @@ from fastapi.templating import Jinja2Templates
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import os
+import sys
 import database as db
 import tmdb
 import kinopoisk
@@ -21,6 +22,11 @@ def _resolve_path(subdir):
     bundle_path = os.environ.get("KINOLOG_BUNDLE_PATH")
     if bundle_path:
         return os.path.join(bundle_path, subdir)
+    if getattr(sys, 'frozen', False):
+        local = os.path.join(os.getcwd(), subdir)
+        if os.path.exists(local):
+            return local
+        return os.path.join(sys._MEIPASS, subdir)
     return subdir
 
 scheduler = AsyncIOScheduler()
