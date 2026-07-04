@@ -125,6 +125,118 @@ async function disconnectDropbox() {
     }
 }
 
+async function loadBackupList() {
+    const container = document.getElementById('backup-list-container');
+    if (!container) return;
+
+    try {
+        const resp = await fetch('/api/backups/list');
+        const backups = await resp.json();
+
+        if (!backups || backups.length === 0) {
+            container.innerHTML = '<p class="backup-empty">Бэкапы не найдены</p>';
+            return;
+        }
+
+        let html = '<div class="backup-list">';
+        for (let i = 0; i < backups.length; i++) {
+            const b = backups[i];
+            const date = new Date(b.modified);
+            const dateStr = date.toLocaleString('ru-RU');
+            const sizeStr = formatSize(b.size);
+            const latestClass = i === 0 ? ' backup-item-latest' : '';
+            const latestBadge = i === 0 ? '<span class="backup-latest-badge">последний</span>' : '';
+            html += `
+                <div class="backup-item${latestClass}">
+                    <div class="backup-item-info">
+                        <span class="backup-item-name">${b.name} ${latestBadge}</span>
+                        <span class="backup-item-meta">${dateStr} &middot; ${sizeStr}</span>
+                    </div>
+                    <div class="backup-item-actions">
+                        <button onclick="restoreBackup('${b.path}')" class="btn btn-sm btn-primary">Восстановить</button>
+                        <button onclick="deleteBackup('${b.path}', '${b.name}')" class="btn btn-sm btn-danger">Удалить</button>
+                    </div>
+                </div>`;
+        }
+        html += '</div>';
+        container.innerHTML = html;
+    } catch (e) {
+        container.innerHTML = '<p class="backup-empty">Ошибка загрузки списка бэкапов</p>';
+    }
+}
+
+async function restoreBackup(path) {
+    if (!confirm('Перед восстановлением будет создан текущий бэкап. Продолжить?')) return;
+
+    const statusEl = document.getElementById('backup-status');
+    statusEl.className = '';
+    statusEl.style.display = 'block';
+    statusEl.textContent = 'Создание бэкапа текущего состояния...';
+
+    try {
+        const backupResp = await fetch('/api/backup', { method: 'POST' });
+        const backupData = await backupResp.json();
+        if (backupData.status === 'skipped') {
+            statusEl.className = 'error';
+            statusEl.textContent = 'Невозможно создать бэкап: Dropbox не подключён';
+            return;
+        }
+    } catch (e) {
+        statusEl.className = 'error';
+        statusEl.textContent = 'Ошибка создания бэкапа перед восстановлением';
+        return;
+    }
+
+    statusEl.textContent = 'Восстановление из бэкапа...';
+
+    try {
+        const formData = new FormData();
+        formData.append('path', path);
+        const resp = await fetch('/api/backups/restore', { method: 'POST', body: formData });
+        const data = await resp.json();
+
+        if (data.status === 'success') {
+            statusEl.className = 'success';
+            statusEl.textContent = data.message + ' Страница будет перезагружена...';
+            setTimeout(() => { location.reload(); }, 2000);
+        } else {
+            statusEl.className = 'error';
+            statusEl.textContent = 'Ошибка: ' + data.message;
+        }
+    } catch (e) {
+        statusEl.className = 'error';
+        statusEl.textContent = 'Ошибка сети при восстановлении';
+    }
+}
+
+async function deleteBackup(path, name) {
+    if (!confirm(`Удалить бэкап "${name}"? Это действие необратимо.`)) return;
+
+    const statusEl = document.getElementById('backup-status');
+    statusEl.className = '';
+    statusEl.style.display = 'block';
+    statusEl.textContent = 'Удаление бэкапа...';
+
+    try {
+        const formData = new FormData();
+        formData.append('path', path);
+        const resp = await fetch('/api/backups/delete', { method: 'POST', body: formData });
+        const data = await resp.json();
+
+        if (data.status === 'success') {
+            statusEl.className = 'success';
+            statusEl.textContent = 'Бэкап удалён';
+            loadBackupList();
+        } else {
+            statusEl.className = 'error';
+            statusEl.textContent = 'Ошибка: ' + data.message;
+        }
+    } catch (e) {
+        statusEl.className = 'error';
+        statusEl.textContent = 'Ошибка сети при удалении';
+    }
+}
+
 async function loadSyncStatus() {
     const statusEl = document.getElementById('sync-status-info');
     if (!statusEl) return;
@@ -170,6 +282,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     loadDropboxStatus();
     loadSyncStatus();
+    loadBackupList();
 
     const params = new URLSearchParams(window.location.search);
     if (params.get('dropbox_connected') === '1') {

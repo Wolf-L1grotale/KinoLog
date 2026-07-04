@@ -5,6 +5,7 @@ from fastapi.templating import Jinja2Templates
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import os
+import sys
 import database as db
 import tmdb
 import kinopoisk
@@ -21,6 +22,11 @@ def _resolve_path(subdir):
     bundle_path = os.environ.get("KINOLOG_BUNDLE_PATH")
     if bundle_path:
         return os.path.join(bundle_path, subdir)
+    if getattr(sys, 'frozen', False):
+        local = os.path.join(os.getcwd(), subdir)
+        if os.path.exists(local):
+            return local
+        return os.path.join(sys._MEIPASS, subdir)
     return subdir
 
 scheduler = AsyncIOScheduler()
@@ -262,6 +268,21 @@ async def trigger_backup():
 async def backup_status():
     status = await backup.get_backup_status()
     return JSONResponse(content=status)
+
+@app.get("/api/backups/list")
+async def list_backups():
+    backups = await backup.list_dropbox_backups()
+    return JSONResponse(content=backups)
+
+@app.post("/api/backups/restore")
+async def restore_backup(path: str = Form(...)):
+    result = await backup.restore_from_backup(path)
+    return JSONResponse(content=result)
+
+@app.post("/api/backups/delete")
+async def delete_backup(path: str = Form(...)):
+    result = await backup.delete_backup(path)
+    return JSONResponse(content=result)
 
 @app.get("/api/sync/status")
 async def sync_status():

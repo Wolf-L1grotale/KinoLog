@@ -1,7 +1,7 @@
-import dropbox
 import os
 import time
 import secrets
+import json
 from urllib.parse import urlencode
 from dotenv import load_dotenv
 
@@ -75,11 +75,87 @@ def refresh_access_token(refresh_token: str) -> dict:
     return resp.json()
 
 
-def get_dropbox_client(access_token: str) -> dropbox.Dropbox:
-    return dropbox.Dropbox(access_token)
-
-
 def is_token_expired(expires_at: float | None) -> bool:
     if not expires_at:
         return False
     return time.time() >= (expires_at - TOKEN_EXPIRY_BUFFER)
+
+
+class HttpDropboxClient:
+    def __init__(self, access_token: str):
+        import httpx
+        self.access_token = access_token
+        self._httpx = httpx
+        self.headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/octet-stream",
+        }
+        self.api_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+        }
+
+    def files_upload(self, file_content, dropbox_path, mode="add"):
+        arg = {"path": dropbox_path, "mode": mode, "autorename": False, "mute": False}
+        headers = self.headers.copy()
+        headers["Dropbox-API-Arg"] = json.dumps(arg)
+        resp = self._httpx.post(
+            "https://content.dropboxapi.com/2/files/upload",
+            headers=headers,
+            content=file_content,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def files_list_folder(self, dropbox_path):
+        resp = self._httpx.post(
+            "https://api.dropboxapi.com/2/files/list_folder",
+            headers=self.api_headers,
+            json={"path": dropbox_path},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return type("Entries", (), {"entries": data.get("entries", [])})()
+
+    def files_download(self, dropbox_path):
+        headers = self.headers.copy()
+        arg = {"path": dropbox_path}
+        headers["Dropbox-API-Arg"] = json.dumps(arg)
+        resp = self._httpx.post(
+            "https://content.dropboxapi.com/2/files/download",
+            headers=headers,
+        )
+        resp.raise_for_status()
+
+        class DownloadResult:
+            def __init__(self, content):
+                self.content = content
+
+        return DownloadResult(resp.content)
+
+    def files_delete_v2(self, dropbox_path):
+        resp = self._httpx.post(
+            "https://api.dropboxapi.com/2/files/delete_v2",
+            headers=self.api_headers,
+            json={"path": dropbox_path},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def users_get_current_account(self):
+        resp = self._httpx.post(
+            "https://api.dropboxapi.com/2/users/get_current_account",
+            headers=self.api_headers,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+        class Account:
+            def __init__(self, d):
+                self.name = type("Name", (), {"display_name": d.get("name", {}).get("display_name", "")})()
+
+        return Account(data)
+
+
+def get_dropbox_client(access_token: str):
+    return HttpDropboxClient(access_token)

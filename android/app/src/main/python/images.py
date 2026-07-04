@@ -1,9 +1,21 @@
 import httpx
 import os
+import sys
 import shutil
 from pathlib import Path
 
-COVERS_DIR = Path("static/covers")
+def _resolve_static(subdir):
+    bundle_path = os.environ.get("KINOLOG_BUNDLE_PATH")
+    if bundle_path:
+        return Path(bundle_path) / subdir
+    if getattr(sys, 'frozen', False):
+        local = Path(os.getcwd()) / subdir
+        if local.exists():
+            return local
+        return Path(sys._MEIPASS) / subdir
+    return Path(subdir)
+
+COVERS_DIR = _resolve_static("static/covers")
 COVERS_DIR.mkdir(parents=True, exist_ok=True)
 
 async def download_image(url: str, filename: str) -> str:

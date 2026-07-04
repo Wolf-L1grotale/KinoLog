@@ -269,6 +269,21 @@ async def backup_status():
     status = await backup.get_backup_status()
     return JSONResponse(content=status)
 
+@app.get("/api/backups/list")
+async def list_backups():
+    backups = await backup.list_dropbox_backups()
+    return JSONResponse(content=backups)
+
+@app.post("/api/backups/restore")
+async def restore_backup(path: str = Form(...)):
+    result = await backup.restore_from_backup(path)
+    return JSONResponse(content=result)
+
+@app.post("/api/backups/delete")
+async def delete_backup(path: str = Form(...)):
+    result = await backup.delete_backup(path)
+    return JSONResponse(content=result)
+
 @app.get("/api/sync/status")
 async def sync_status():
     import sync

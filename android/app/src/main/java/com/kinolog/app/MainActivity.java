@@ -142,10 +142,6 @@ public class MainActivity extends Activity {
     }
     
     private void copyAssetFile(AssetManager assetManager, String srcFile, File dstFile) throws IOException {
-        if (dstFile.exists()) {
-            return;
-        }
-        
         try (InputStream in = assetManager.open(srcFile);
              OutputStream out = new FileOutputStream(dstFile)) {
             byte[] buffer = new byte[1024];
