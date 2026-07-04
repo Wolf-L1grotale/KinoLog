@@ -369,6 +369,200 @@ async def dropbox_disconnect():
     await db.delete_dropbox_tokens()
     return JSONResponse(content={"status": "disconnected"})
 
+
+@app.get("/config", response_class=HTMLResponse)
+async def config_page(request: Request):
+    app_path = os.environ.get("KINOLOG_APP_PATH") or os.path.dirname(os.path.abspath(db.DATABASE_PATH))
+    env_path = os.path.join(app_path, "config", ".env")
+    env_content = ""
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            env_content = f.read()
+    return HTMLResponse(content=f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>KinoLog - Конфигурация</title>
+    <style>
+        body {{ font-family: sans-serif; background: #1a1a1a; color: #fff; padding: 20px; }}
+        h1 {{ color: #4CAF50; }}
+        textarea {{ width: 100%; height: 200px; background: #2d2d2d; color: #fff; border: 1px solid #444; padding: 10px; font-family: monospace; font-size: 14px; box-sizing: border-box; }}
+        .btn {{ background: #4CAF50; color: white; border: none; padding: 10px 20px; margin: 5px; cursor: pointer; border-radius: 4px; font-size: 14px; }}
+        .btn:hover {{ background: #45a049; }}
+        .btn-secondary {{ background: #555; }}
+        .btn-secondary:hover {{ background: #666; }}
+        .btn-danger {{ background: #f44336; }}
+        .btn-danger:hover {{ background: #d32f2f; }}
+        .info {{ background: #2d2d2d; padding: 15px; border-radius: 8px; margin: 10px 0; }}
+        .path {{ color: #888; font-family: monospace; font-size: 12px; }}
+        .success {{ color: #4CAF50; margin: 10px 0; }}
+        .error {{ color: #f44336; margin: 10px 0; }}
+        .buttons {{ margin: 15px 0; }}
+    </style>
+</head>
+<body>
+    <h1>KinoLog - Конфигурация</h1>
+    <div class="info">
+        <p><strong>Путь приложения:</strong></p>
+        <p class="path">{app_path}</p>
+    </div>
+    <h3>Настройки (.env)</h3>
+    <form id="config-form">
+        <textarea id="env-content" name="env">{env_content}</textarea>
+        <div class="buttons">
+            <button type="submit" class="btn">Сохранить</button>
+            <button type="button" class="btn btn-secondary" onclick="window.location.href='/'">Назад</button>
+        </div>
+    </form>
+    <div id="status"></div>
+
+    <div class="info" style="margin-top:20px">
+        <h3>Часовой пояс</h3>
+        <p>Текущий: <strong id="tz-current">...</strong></p>
+        <div style="margin:10px 0">
+            <select id="tz-select" style="background:#2d2d2d;color:#fff;border:1px solid #444;padding:8px;border-radius:4px;font-size:14px;width:100%;-webkit-appearance:auto;appearance:auto">
+            </select>
+        </div>
+        <div class="buttons">
+            <button type="button" class="btn" onclick="saveTimezone()">Сохранить часовой пояс</button>
+        </div>
+        <div id="tz-status"></div>
+    </div>
+
+    <script>
+        document.getElementById('config-form').addEventListener('submit', async (e) => {{
+            e.preventDefault();
+            const content = document.getElementById('env-content').value;
+            try {{
+                const resp = await fetch('/api/config/save', {{
+                    method: 'POST',
+                    headers: {{'Content-Type': 'application/json'}},
+                    body: JSON.stringify({{ content: content }})
+                }});
+                const data = await resp.json();
+                const status = document.getElementById('status');
+                if (data.status === 'success') {{
+                    status.innerHTML = '<p class="success">Настройки сохранены!</p>';
+                }} else {{
+                    let errMsg = data.message || 'Неизвестная ошибка';
+                    if (data.detail) {{
+                        errMsg = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+                    }}
+                    status.innerHTML = '<p class="error">Ошибка: ' + errMsg + '</p>';
+                }}
+            }} catch (err) {{
+                document.getElementById('status').innerHTML = '<p class="error">Ошибка сохранения</p>';
+            }}
+        }});
+
+        const tzOptions = [
+            ["UTC-12:00",-43200],["UTC-11:00",-39600],["UTC-10:00",-36000],
+            ["UTC-09:00",-32400],["UTC-08:00",-28800],["UTC-07:00",-25200],
+            ["UTC-06:00",-21600],["UTC-05:00",-18000],["UTC-04:00",-14400],
+            ["UTC-03:00",-10800],["UTC-02:00",-7200],["UTC-01:00",-3600],
+            ["UTC+00:00",0],["UTC+01:00",3600],["UTC+02:00",7200],
+            ["UTC+03:00",10800],["UTC+04:00",14400],["UTC+05:00",18000],
+            ["UTC+05:30",19800],["UTC+06:00",21600],["UTC+07:00",25200],
+            ["UTC+08:00",28800],["UTC+09:00",32400],["UTC+10:00",36000],
+            ["UTC+11:00",39600],["UTC+12:00",43200]
+        ];
+
+        async function loadTimezone() {{
+            try {{
+                const resp = await fetch('/api/timezone');
+                const data = await resp.json();
+                const sel = document.getElementById('tz-select');
+                sel.innerHTML = '';
+                for (const [label, offset] of tzOptions) {{
+                    const opt = document.createElement('option');
+                    opt.value = offset;
+                    opt.textContent = label;
+                    if (offset === data.offset_seconds) opt.selected = true;
+                    sel.appendChild(opt);
+                }}
+                const autoLabel = data.auto ? ' (авто)' : '';
+                document.getElementById('tz-current').textContent = data.display + autoLabel;
+            }} catch(e) {{
+                document.getElementById('tz-current').textContent = 'ошибка';
+            }}
+        }}
+
+        async function saveTimezone() {{
+            const offset = parseInt(document.getElementById('tz-select').value);
+            const statusEl = document.getElementById('tz-status');
+            try {{
+                const resp = await fetch('/api/timezone', {{
+                    method: 'POST',
+                    headers: {{'Content-Type': 'application/json'}},
+                    body: JSON.stringify({{ offset_seconds: offset }})
+                }});
+                const data = await resp.json();
+                if (data.status === 'success') {{
+                    statusEl.innerHTML = '<p class="success">Часовой пояс: ' + data.display + '</p>';
+                    document.getElementById('tz-current').textContent = data.display;
+                }} else {{
+                    statusEl.innerHTML = '<p class="error">Ошибка: ' + (data.error || '') + '</p>';
+                }}
+            }} catch(e) {{
+                statusEl.innerHTML = '<p class="error">Ошибка сохранения</p>';
+            }}
+        }}
+
+        loadTimezone();
+    </script>
+</body>
+</html>""")
+
+
+@app.post("/api/config/save")
+async def save_config(request: Request):
+    try:
+        data = await request.json()
+        env_content = data.get("content", "")
+        app_path = os.environ.get("KINOLOG_APP_PATH") or os.path.dirname(os.path.abspath(db.DATABASE_PATH))
+        env_path = os.path.join(app_path, "config", ".env")
+        os.makedirs(os.path.dirname(env_path), exist_ok=True)
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write(env_content)
+        return JSONResponse(content={"status": "success"})
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)})
+
+
+@app.get("/api/timezone")
+async def get_timezone():
+    try:
+        from timezone_utils import get_tz_offset, offset_to_string
+        app_path = os.environ.get("KINOLOG_APP_PATH") or os.path.dirname(os.path.abspath(db.DATABASE_PATH))
+        cfg_path = os.path.join(app_path, "timezone_config.json")
+        offset = get_tz_offset()
+        return JSONResponse(content={
+            "offset_seconds": offset,
+            "display": offset_to_string(offset),
+            "auto": not os.path.exists(cfg_path)
+        })
+    except Exception as e:
+        return JSONResponse(content={"error": str(e)})
+
+
+@app.post("/api/timezone")
+async def set_timezone(request: Request):
+    try:
+        data = await request.json()
+        offset = data.get("offset_seconds")
+        if offset is None:
+            return JSONResponse(content={"error": "offset_seconds required"})
+        from timezone_utils import save_timezone_config, offset_to_string
+        save_timezone_config(offset)
+        return JSONResponse(content={
+            "status": "success",
+            "display": offset_to_string(offset)
+        })
+    except Exception as e:
+        return JSONResponse(content={"error": str(e)})
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)

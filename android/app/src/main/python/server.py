@@ -57,6 +57,11 @@ def start_server(port, app_path, db_path):
         if os.path.exists(static_dir):
             app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
+        covers_dir = os.path.join(os.environ.get("KINOLOG_APP_PATH", ""), "static", "covers")
+        if not os.path.exists(covers_dir):
+            os.makedirs(covers_dir, exist_ok=True)
+        app.mount("/static/covers", StaticFiles(directory=covers_dir), name="covers")
+
         templates = Jinja2Templates(directory=_resolve_path("templates"))
 
         @app.get("/", response_class=HTMLResponse)
@@ -303,6 +308,37 @@ def start_server(port, app_path, db_path):
             threading.Thread(target=restart, daemon=True).start()
             return JSONResponse(content={"status": "restarting"})
 
+        @app.get("/api/timezone")
+        async def get_timezone():
+            try:
+                from timezone_utils import get_tz_offset, offset_to_string
+                offset = get_tz_offset()
+                return JSONResponse(content={
+                    "offset_seconds": offset,
+                    "display": offset_to_string(offset),
+                    "auto": not os.path.exists(
+                        os.path.join(_get_app_path(), "timezone_config.json")
+                    )
+                })
+            except Exception as e:
+                return JSONResponse(content={"error": str(e)})
+
+        @app.post("/api/timezone")
+        async def set_timezone(request: Request):
+            try:
+                data = await request.json()
+                offset = data.get("offset_seconds")
+                if offset is None:
+                    return JSONResponse(content={"error": "offset_seconds required"})
+                from timezone_utils import save_timezone_config, offset_to_string
+                save_timezone_config(offset)
+                return JSONResponse(content={
+                    "status": "success",
+                    "display": offset_to_string(offset)
+                })
+            except Exception as e:
+                return JSONResponse(content={"error": str(e)})
+
         @app.get("/config", response_class=HTMLResponse)
         async def config_page(request: Request):
             env_path = os.path.join(app_path, "config", ".env")
@@ -351,6 +387,20 @@ def start_server(port, app_path, db_path):
         </div>
     </form>
     <div id="status"></div>
+
+    <div class="info" style="margin-top:20px">
+        <h3>Часовой пояс</h3>
+        <p>Текущий: <strong id="tz-current">...</strong></p>
+        <div style="margin:10px 0">
+            <select id="tz-select" style="background:#2d2d2d;color:#fff;border:1px solid #444;padding:8px;border-radius:4px;font-size:14px;width:100%;-webkit-appearance:auto;appearance:auto">
+            </select>
+        </div>
+        <div class="buttons">
+            <button type="button" class="btn" onclick="saveTimezone()">Сохранить часовой пояс</button>
+        </div>
+        <div id="tz-status"></div>
+    </div>
+
     <script>
         document.getElementById('config-form').addEventListener('submit', async (e) => {{
             e.preventDefault();
@@ -384,6 +434,61 @@ def start_server(port, app_path, db_path):
                 document.getElementById('status').innerHTML = '<p class="error">Ошибка перезапуска</p>';
             }}
         }}
+
+        const tzOptions = [
+            ["UTC-12:00",-43200],["UTC-11:00",-39600],["UTC-10:00",-36000],
+            ["UTC-09:00",-32400],["UTC-08:00",-28800],["UTC-07:00",-25200],
+            ["UTC-06:00",-21600],["UTC-05:00",-18000],["UTC-04:00",-14400],
+            ["UTC-03:00",-10800],["UTC-02:00",-7200],["UTC-01:00",-3600],
+            ["UTC+00:00",0],["UTC+01:00",3600],["UTC+02:00",7200],
+            ["UTC+03:00",10800],["UTC+04:00",14400],["UTC+05:00",18000],
+            ["UTC+05:30",19800],["UTC+06:00",21600],["UTC+07:00",25200],
+            ["UTC+08:00",28800],["UTC+09:00",32400],["UTC+10:00",36000],
+            ["UTC+11:00",39600],["UTC+12:00",43200]
+        ];
+
+        async function loadTimezone() {{
+            try {{
+                const resp = await fetch('/api/timezone');
+                const data = await resp.json();
+                const sel = document.getElementById('tz-select');
+                sel.innerHTML = '';
+                for (const [label, offset] of tzOptions) {{
+                    const opt = document.createElement('option');
+                    opt.value = offset;
+                    opt.textContent = label;
+                    if (offset === data.offset_seconds) opt.selected = true;
+                    sel.appendChild(opt);
+                }}
+                const autoLabel = data.auto ? ' (авто)' : '';
+                document.getElementById('tz-current').textContent = data.display + autoLabel;
+            }} catch(e) {{
+                document.getElementById('tz-current').textContent = 'ошибка';
+            }}
+        }}
+
+        async function saveTimezone() {{
+            const offset = parseInt(document.getElementById('tz-select').value);
+            const statusEl = document.getElementById('tz-status');
+            try {{
+                const resp = await fetch('/api/timezone', {{
+                    method: 'POST',
+                    headers: {{'Content-Type': 'application/json'}},
+                    body: JSON.stringify({{ offset_seconds: offset }})
+                }});
+                const data = await resp.json();
+                if (data.status === 'success') {{
+                    statusEl.innerHTML = '<p class="success">Часовой пояс: ' + data.display + '</p>';
+                    document.getElementById('tz-current').textContent = data.display;
+                }} else {{
+                    statusEl.innerHTML = '<p class="error">Ошибка: ' + (data.error || '') + '</p>';
+                }}
+            }} catch(e) {{
+                statusEl.innerHTML = '<p class="error">Ошибка сохранения</p>';
+            }}
+        }}
+
+        loadTimezone();
     </script>
 </body>
 </html>""")

@@ -149,7 +149,12 @@ async def list_dropbox_backups() -> list:
                 try:
                     ts = name.replace("kinolog_backup_", "").replace(".zip", "")
                     local_dt = datetime.strptime(ts, "%Y%m%d_%H%M%S")
-                    local_tz = timezone(timedelta(seconds=-time.timezone if time.tm_isdst == 0 else -time.altzone))
+                    try:
+                        from timezone_utils import get_tz_offset
+                        offset = get_tz_offset()
+                    except Exception:
+                        offset = 0
+                    local_tz = timezone(timedelta(seconds=offset))
                     local_dt = local_dt.replace(tzinfo=local_tz)
                     modified = local_dt.isoformat()
                 except Exception:

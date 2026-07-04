@@ -12,6 +12,12 @@ from pathlib import Path
 import database as db
 import dropbox_auth
 
+try:
+    from timezone_utils import now_iso
+except ImportError:
+    def now_iso():
+        return datetime.now(timezone.utc).isoformat()
+
 SYNC_FILE_NAME = "kinolog_sync.zip"
 SYNC_STATE_FILE = "sync_state.json"
 
@@ -61,7 +67,7 @@ def create_sync_zip(db_path=None):
 
         metadata = {
             "timestamp": time.time(),
-            "device_time": datetime.now(timezone.utc).isoformat(),
+            "device_time": now_iso(),
             "db_hash": calculate_db_hash(db_path)
         }
         zipf.writestr("metadata.json", json.dumps(metadata))

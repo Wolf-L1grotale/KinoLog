@@ -121,7 +121,11 @@ async def update_title(tmdb_id: int, **kwargs) -> Optional[Dict]:
         if not updates:
             return await get_title(tmdb_id)
 
-        updates['updated_at'] = datetime.now().isoformat()
+        try:
+            from timezone_utils import now_iso
+            updates['updated_at'] = now_iso()
+        except ImportError:
+            updates['updated_at'] = datetime.now().isoformat()
         set_clause = ", ".join([f"{k} = ?" for k in updates.keys()])
         values = list(updates.values()) + [tmdb_id]
 
@@ -162,11 +166,16 @@ async def get_database_size() -> int:
 
 async def log_sync(sync_type: str, status: str, message: str = None,
                    local_hash: str = None, remote_hash: str = None):
+    try:
+        from timezone_utils import now_iso
+        sync_time = now_iso()
+    except ImportError:
+        sync_time = datetime.now().isoformat()
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
-            """INSERT INTO sync_log (sync_type, status, message, local_hash, remote_hash)
-               VALUES (?, ?, ?, ?, ?)""",
-            (sync_type, status, message, local_hash, remote_hash)
+            """INSERT INTO sync_log (sync_time, sync_type, status, message, local_hash, remote_hash)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (sync_time, sync_type, status, message, local_hash, remote_hash)
         )
         await db.commit()
 

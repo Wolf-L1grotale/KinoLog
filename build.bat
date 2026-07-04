@@ -84,6 +84,7 @@ copy /Y "backup.py" "android\app\src\main\python\" >nul 2>&1
 copy /Y "dropbox_auth.py" "android\app\src\main\python\" >nul 2>&1
 copy /Y "images.py" "android\app\src\main\python\" >nul 2>&1
 copy /Y "sync.py" "android\app\src\main\python\" >nul 2>&1
+copy /Y "timezone_utils.py" "android\app\src\main\python\" >nul 2>&1
 echo [ANDROID] Python files copied
 
 echo [ANDROID] Copying templates...
