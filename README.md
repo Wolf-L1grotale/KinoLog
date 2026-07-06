@@ -13,7 +13,7 @@
 
 ---
 
-![KinoLog](screens/screen.png)
+![KinoLog](https://github.com/Wolf-L1grotale/KinoLog/blob/master/screens/screen.png)
 
 **KinoLog** — веб-приложение для отслеживания просмотренных фильмов, сериалов и аниме. Ищет контент через несколько API, ведёт статистику и автоматически сохраняет бэкапы в Dropbox.
 
