@@ -109,7 +109,7 @@ async def _read_remote_titles(remote_db_path):
 async def merge_databases_from_zip(local_db_path, zip_bytes):
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zipf:
         if "kinolog.db" not in zipf.namelist():
-            return {"inserted": 0, "updated": 0}
+            return {"inserted": 0, "updated": 0, "deleted": 0}
 
         tmp_dir = tempfile.mkdtemp()
         try:
@@ -122,13 +122,31 @@ async def merge_databases_from_zip(local_db_path, zip_bytes):
 
             inserted = 0
             updated = 0
+            deleted = 0
+
+            remote_tmdb_ids = set()
 
             for r in remote_titles:
                 tmdb_id = r.get("tmdb_id")
                 if not tmdb_id:
                     continue
 
-                local = await db.get_title(tmdb_id)
+                remote_tmdb_ids.add(tmdb_id)
+                deleted_at = r.get("deleted_at")
+
+                if deleted_at:
+                    local = await db.get_title_any(tmdb_id)
+                    if local:
+                        async with aiosqlite.connect(local_db_path) as ldb:
+                            await ldb.execute(
+                                "UPDATE titles SET deleted_at = ?, updated_at = ? WHERE tmdb_id = ?",
+                                (deleted_at, deleted_at, tmdb_id)
+                            )
+                            await ldb.commit()
+                        deleted += 1
+                    continue
+
+                local = await db.get_title_any(tmdb_id)
 
                 if local is None:
                     await db.add_title(
@@ -155,6 +173,8 @@ async def merge_databases_from_zip(local_db_path, zip_bytes):
                         notes=r.get("notes", ""),
                     )
                     inserted += 1
+                elif local.get("deleted_at"):
+                    continue
                 else:
                     r_ts = str(r.get("updated_at") or "")
                     l_ts = str(local.get("updated_at") or "")
@@ -168,6 +188,24 @@ async def merge_databases_from_zip(local_db_path, zip_bytes):
                         )
                         updated += 1
 
+            all_local = await db.get_all_titles_including_deleted()
+            for local_title in all_local:
+                local_tmdb_id = local_title.get("tmdb_id")
+                if local_tmdb_id and local_tmdb_id not in remote_tmdb_ids:
+                    if not local_title.get("deleted_at"):
+                        try:
+                            from timezone_utils import now_iso
+                            now = now_iso()
+                        except ImportError:
+                            now = datetime.now().isoformat()
+                        async with aiosqlite.connect(local_db_path) as ldb:
+                            await ldb.execute(
+                                "UPDATE titles SET deleted_at = ?, updated_at = ? WHERE tmdb_id = ?",
+                                (now, now, local_tmdb_id)
+                            )
+                            await ldb.commit()
+                        deleted += 1
+
             covers_dir = os.path.join(_get_app_path(), "static", "covers")
             os.makedirs(covers_dir, exist_ok=True)
             for name in zipf.namelist():
@@ -179,9 +217,9 @@ async def merge_databases_from_zip(local_db_path, zip_bytes):
                             with open(cover_path, "wb") as dst:
                                 dst.write(src.read())
 
-            return {"inserted": inserted, "updated": updated}
+            return {"inserted": inserted, "updated": updated, "deleted": deleted}
         except Exception as e:
-            return {"inserted": 0, "updated": 0, "error": str(e)}
+            return {"inserted": 0, "updated": 0, "deleted": 0, "error": str(e)}
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -271,10 +309,18 @@ async def sync_on_startup(db_path):
     if merge_result and not merge_result.get("error"):
         ins = merge_result['inserted']
         upd = merge_result['updated']
-        if ins == 0 and upd == 0:
+        del_count = merge_result.get('deleted', 0)
+        if ins == 0 and upd == 0 and del_count == 0:
             msg = "Данные актуальны"
         else:
-            msg = f"Добавлено: {ins}, обновлено: {upd}"
+            parts = []
+            if ins > 0:
+                parts.append(f"Добавлено: {ins}")
+            if upd > 0:
+                parts.append(f"Обновлено: {upd}")
+            if del_count > 0:
+                parts.append(f"Удалено: {del_count}")
+            msg = ", ".join(parts)
     else:
         msg = "Данные синхронизированы"
 
@@ -301,10 +347,18 @@ async def sync_after_connect(db_path):
         if merge_result and not merge_result.get("error"):
             ins = merge_result['inserted']
             upd = merge_result['updated']
-            if ins == 0 and upd == 0:
+            del_count = merge_result.get('deleted', 0)
+            if ins == 0 and upd == 0 and del_count == 0:
                 msg = "Данные актуальны"
             else:
-                msg = f"Добавлено: {ins}, обновлено: {upd}"
+                parts = []
+                if ins > 0:
+                    parts.append(f"Добавлено: {ins}")
+                if upd > 0:
+                    parts.append(f"Обновлено: {upd}")
+                if del_count > 0:
+                    parts.append(f"Удалено: {del_count}")
+                msg = ", ".join(parts)
         else:
             msg = "Данные синхронизированы"
         await db.log_sync("connect", "restored", msg, calculate_db_hash(db_path))
@@ -344,10 +398,18 @@ async def force_sync(db_path=None):
         if merge_result and not merge_result.get("error"):
             ins = merge_result['inserted']
             upd = merge_result['updated']
-            if ins == 0 and upd == 0:
+            del_count = merge_result.get('deleted', 0)
+            if ins == 0 and upd == 0 and del_count == 0:
                 msg = "Данные уже синхронизированы"
             else:
-                msg = f"Слияние: добавлено {ins}, обновлено {upd}"
+                parts = []
+                if ins > 0:
+                    parts.append(f"добавлено {ins}")
+                if upd > 0:
+                    parts.append(f"обновлено {upd}")
+                if del_count > 0:
+                    parts.append(f"удалено {del_count}")
+                msg = "Слияние: " + ", ".join(parts)
         else:
             err = merge_result.get("error", "") if merge_result else ""
             msg = "Слияние выполнено" + (f" ({err})" if err else "")

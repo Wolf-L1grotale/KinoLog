@@ -33,6 +33,7 @@ async def init_db():
                 total_seasons INTEGER DEFAULT 0,
                 total_episodes INTEGER DEFAULT 0,
                 notes TEXT,
+                deleted_at TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -69,6 +70,12 @@ async def init_db():
         """)
         await db.commit()
 
+        try:
+            await db.execute("ALTER TABLE titles ADD COLUMN deleted_at TIMESTAMP")
+            await db.commit()
+        except Exception:
+            pass
+
 async def add_title(tmdb_id: int, title: str, original_title: str, media_type: str,
                    poster_path: str, backdrop_path: str, overview: str,
                    release_date: str, vote_average: float,
@@ -78,36 +85,51 @@ async def add_title(tmdb_id: int, title: str, original_title: str, media_type: s
     async with aiosqlite.connect(DATABASE_PATH) as db:
         db.row_factory = aiosqlite.Row
         try:
+            from timezone_utils import now_iso
+            now = now_iso()
+        except ImportError:
+            now = datetime.now().isoformat()
+        try:
             await db.execute("""
                 INSERT INTO titles (tmdb_id, imdb_id, title, original_title, media_type, poster_path,
                                    backdrop_path, local_poster_path, local_backdrop_path,
                                    overview, release_date, vote_average,
-                                   total_seasons, total_episodes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   total_seasons, total_episodes, deleted_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             """, (tmdb_id, imdb_id, title, original_title, media_type, poster_path,
                   backdrop_path, local_poster_path, local_backdrop_path,
                   overview, release_date, vote_average,
                   total_seasons, total_episodes))
             await db.commit()
-            cursor = await db.execute("SELECT * FROM titles WHERE tmdb_id = ?", (tmdb_id,))
+            cursor = await db.execute("SELECT * FROM titles WHERE tmdb_id = ? AND deleted_at IS NULL", (tmdb_id,))
             row = await cursor.fetchone()
             return dict(row) if row else None
         except aiosqlite.IntegrityError:
-            cursor = await db.execute("SELECT * FROM titles WHERE tmdb_id = ?", (tmdb_id,))
+            await db.execute("""
+                UPDATE titles SET deleted_at = NULL, title = ?, original_title = ?,
+                    media_type = ?, poster_path = ?, backdrop_path = ?,
+                    overview = ?, release_date = ?, vote_average = ?,
+                    total_seasons = ?, total_episodes = ?, imdb_id = ?
+                WHERE tmdb_id = ?
+            """, (title, original_title, media_type, poster_path, backdrop_path,
+                  overview, release_date, vote_average, total_seasons, total_episodes,
+                  imdb_id, tmdb_id))
+            await db.commit()
+            cursor = await db.execute("SELECT * FROM titles WHERE tmdb_id = ? AND deleted_at IS NULL", (tmdb_id,))
             row = await cursor.fetchone()
             return dict(row) if row else None
 
 async def get_all_titles() -> List[Dict]:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM titles ORDER BY updated_at DESC")
+        cursor = await db.execute("SELECT * FROM titles WHERE deleted_at IS NULL ORDER BY updated_at DESC")
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
 
 async def get_title(tmdb_id: int) -> Optional[Dict]:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM titles WHERE tmdb_id = ?", (tmdb_id,))
+        cursor = await db.execute("SELECT * FROM titles WHERE tmdb_id = ? AND deleted_at IS NULL", (tmdb_id,))
         row = await cursor.fetchone()
         return dict(row) if row else None
 
@@ -138,7 +160,15 @@ async def update_title(tmdb_id: int, **kwargs) -> Optional[Dict]:
 
 async def delete_title(tmdb_id: int) -> bool:
     async with aiosqlite.connect(DATABASE_PATH) as db:
-        cursor = await db.execute("DELETE FROM titles WHERE tmdb_id = ?", (tmdb_id,))
+        try:
+            from timezone_utils import now_iso
+            now = now_iso()
+        except ImportError:
+            now = datetime.now().isoformat()
+        cursor = await db.execute(
+            "UPDATE titles SET deleted_at = ? WHERE tmdb_id = ? AND deleted_at IS NULL",
+            (now, tmdb_id)
+        )
         await db.commit()
         return cursor.rowcount > 0
 
@@ -146,11 +176,34 @@ async def search_titles_db(query: str) -> List[Dict]:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
-            "SELECT * FROM titles WHERE title LIKE ? OR original_title LIKE ?",
+            "SELECT * FROM titles WHERE (title LIKE ? OR original_title LIKE ?) AND deleted_at IS NULL",
             (f"%{query}%", f"%{query}%")
         )
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
+
+
+async def get_all_titles_including_deleted() -> List[Dict]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM titles ORDER BY updated_at DESC")
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+
+async def hard_delete_title(tmdb_id: int) -> bool:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("DELETE FROM titles WHERE tmdb_id = ?", (tmdb_id,))
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def get_title_any(tmdb_id: int) -> Optional[Dict]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM titles WHERE tmdb_id = ?", (tmdb_id,))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
 async def log_backup(status: str, file_size: int = 0, error_message: str = None):
     async with aiosqlite.connect(DATABASE_PATH) as db:
