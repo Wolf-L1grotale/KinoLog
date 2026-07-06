@@ -13,6 +13,8 @@
 
 ---
 
+![KinoLog](screens/screen.png)
+
 **KinoLog** — веб-приложение для отслеживания просмотренных фильмов, сериалов и аниме. Ищет контент через несколько API, ведёт статистику и автоматически сохраняет бэкапы в Dropbox.
 
 ## Возможности
@@ -34,7 +36,7 @@
 
 ### Windows (.exe)
 
-Скачайте готовый `.exe` файл из [Releases](https://github.com/username/kinolog/releases) или соберите самостоятельно:
+Скачайте готовый `.exe` файл из [Releases](https://github.com/Wolf-L1grotale/KinoLog/releases) или соберите самостоятельно:
 
 ```bash
 build.bat
@@ -44,7 +46,7 @@ Executable будет в папке `dist/KinoLog.exe`.
 
 ### Android (APK)
 
-Скачайте `.apk` файл из [Releases](https://github.com/username/kinolog/releases) или соберите:
+Скачайте `.apk` файл из [Releases](https://github.com/Wolf-L1grotale/KinoLog/releases) или соберите:
 
 ```bash
 cd android
@@ -56,7 +58,7 @@ build.bat
 #### 1. Клонируйте репозиторий
 
 ```bash
-git clone https://github.com/username/kinolog.git
+git clone https://github.com/Wolf-L1grotale/KinoLog.git
 cd kinolog
 ```
 
