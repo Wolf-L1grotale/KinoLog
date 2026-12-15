@@ -451,6 +451,54 @@ section h2 {
     font-weight: bold;
 }
 
+.title-meta .personal-rating {
+    background: var(--accent, #4CAF50);
+    color: #fff;
+}
+
+.personal-rating-widget {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 24px;
+    padding: 16px;
+    background: var(--bg-hover);
+    border-radius: 8px;
+}
+
+.personal-rating-widget .stars {
+    display: flex;
+    gap: 2px;
+}
+
+.personal-rating-widget .star {
+    font-size: 1.5rem;
+    cursor: pointer;
+    color: var(--text-secondary);
+    transition: color 0.15s;
+    user-select: none;
+}
+
+.personal-rating-widget .star.active {
+    color: var(--warning);
+}
+
+.personal-rating-widget .star:hover {
+    color: var(--warning);
+}
+
+.personal-rating-widget .rating-value {
+    font-size: 1.1rem;
+    font-weight: bold;
+    color: var(--text-primary);
+    min-width: 24px;
+}
+
+.btn-small {
+    padding: 4px 12px;
+    font-size: 0.8rem;
+}
+
 .overview {
     color: var(--text-secondary);
     line-height: 1.8;
@@ -968,3 +1016,18 @@ footer {
         flex: 1;
     }
 }
+
+.sync-providers { display: grid; gap: 8px; margin: 10px 0 16px; }
+.sync-provider-option { display: flex; gap: 8px; align-items: center; color: #ddd; font-size: 0.95rem; flex-wrap: wrap; }
+.sync-provider-option input { accent-color: #8a7dff; }
+.sync-provider-note { color: #999; font-weight: 400; }
+.sync-provider-disabled { opacity: 0.6; }
+.sync-provider-card { background: #1a1a1a; border: 1px solid #333; border-radius: 10px; padding: 14px; }
+.sync-provider-card-header { display:flex; justify-content:space-between; gap:12px; align-items:flex-start; margin-bottom:12px; }
+.sync-status-badge { padding:4px 10px; border-radius: 999px; font-size: 0.8rem; border:1px solid #444; color:#bbb; white-space:nowrap; }
+.sync-status-badge.ok { color:#8ef0a8; border-color:#2f6b45; background:#14261a; }
+.sync-status-badge.muted { color:#bbb; border-color:#444; background:#202020; }
+.sync-provider-config { margin-top: 8px; }
+.sync-field { margin-bottom: 10px; }
+.sync-field label { display:block; margin-bottom:4px; color:#bbb; font-size:0.85rem; }
+.sync-field input { background:#111; border:1px solid #444; color:#eee; border-radius:6px; padding:10px; box-sizing:border-box; }

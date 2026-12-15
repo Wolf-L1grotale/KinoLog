@@ -13,6 +13,12 @@ DROPBOX_REDIRECT_URI = os.getenv("DROPBOX_REDIRECT_URI", "http://localhost:8000/
 
 _oauth_states: dict[str, float] = {}
 TOKEN_EXPIRY_BUFFER = 300
+# A sync zip contains the DB plus covers and can be several MB on a slow link.
+REQUEST_TIMEOUT = 120
+
+
+class DropboxConflictError(Exception):
+    """Raised when a revision-conditioned upload loses the race."""
 
 
 def get_app_key() -> str:
@@ -96,14 +102,31 @@ class HttpDropboxClient:
         }
 
     def files_upload(self, file_content, dropbox_path, mode="add"):
-        arg = {"path": dropbox_path, "mode": mode, "autorename": False, "mute": False}
+        # `mode` may be a string ("add"/"overwrite") or a dict, e.g.
+        # {".tag": "update", "update": "<rev>"} for compare-and-swap uploads.
+        arg = {"path": dropbox_path, "mode": mode, "autorename": False, "mute": True}
         headers = self.headers.copy()
         headers["Dropbox-API-Arg"] = json.dumps(arg)
         resp = self._httpx.post(
             "https://content.dropboxapi.com/2/files/upload",
             headers=headers,
             content=file_content,
+            timeout=REQUEST_TIMEOUT,
         )
+        if resp.status_code == 409 and isinstance(mode, dict) and mode.get(".tag") == "update":
+            raise DropboxConflictError("Cloud copy changed during sync")
+        resp.raise_for_status()
+        return resp.json()
+
+    def files_get_metadata(self, dropbox_path):
+        resp = self._httpx.post(
+            "https://api.dropboxapi.com/2/files/get_metadata",
+            headers=self.api_headers,
+            json={"path": dropbox_path, "include_deleted": False},
+            timeout=REQUEST_TIMEOUT,
+        )
+        if resp.status_code == 409:
+            return None
         resp.raise_for_status()
         return resp.json()
 
@@ -124,7 +147,10 @@ class HttpDropboxClient:
         resp = self._httpx.post(
             "https://content.dropboxapi.com/2/files/download",
             headers=headers,
+            timeout=REQUEST_TIMEOUT,
         )
+        if resp.status_code == 409:
+            return None
         resp.raise_for_status()
 
         class DownloadResult:

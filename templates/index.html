@@ -16,6 +16,7 @@
         <nav>
             <a href="/" class="nav-link active">Главная</a>
             <a href="/search" class="nav-link">Поиск</a>
+            <a href="/sync" class="nav-link">Синхронизация</a>
             <a href="/config" class="nav-link">Конфиг</a>
         </nav>
 
@@ -116,51 +117,12 @@
         </section>
 
         <section class="backup-section">
-            <h2>Резервное копирование</h2>
-            <div class="dropbox-status-bar" id="dropbox-status-bar">
-                <div class="dropbox-info">
-                    <span class="dropbox-icon">📦</span>
-                    <span id="dropbox-status-text">Проверка...</span>
-                </div>
-                <div id="dropbox-actions"></div>
+            <h2>Синхронизация и бэкапы</h2>
+            <p class="backup-hint" style="margin-bottom:12px;">Настройка Dropbox / WebDAV / Папки, ручная синхронизация и резервные копии вынесены на отдельную страницу.</p>
+            <div class="backup-buttons">
+                <a href="/sync" class="btn btn-primary">Открыть синхронизацию</a>
             </div>
-            <div class="backup-status-info">
-                {% if backup_info.last_backup %}
-                <div class="backup-detail">
-                    <span class="backup-label">Последний бэкап:</span>
-                    <span class="backup-value">{{ backup_info.last_backup[:16] if backup_info.last_backup else 'нет' }}</span>
-                </div>
-                <div class="backup-detail">
-                    <span class="backup-label">Статус:</span>
-                    <span class="backup-value {{ backup_info.status }}">{{ 'Успешно' if backup_info.status == 'success' else 'Ошибка' }}</span>
-                </div>
-                {% if backup_info.file_size %}
-                <div class="backup-detail">
-                    <span class="backup-label">Размер:</span>
-                    <span class="backup-value">{{ (backup_info.file_size / 1024 / 1024)|round(2) }} MB</span>
-                </div>
-                {% endif %}
-                {% else %}
-                <p class="backup-empty">Бэкапы ещё не выполнялись</p>
-                {% endif %}
-            </div>
-            <div class="backup-actions">
-                <p class="backup-hint">Автоматическое копирование в Dropbox ежедневно в 03:00</p>
-                <div class="backup-buttons">
-                    <button onclick="triggerBackup()" class="btn btn-primary" id="backup-btn">Сделать бэкап сейчас</button>
-                    <button onclick="forceSync()" class="btn btn-primary" id="sync-btn">Синхронизировать</button>
-                </div>
-            </div>
-            <div id="sync-status-info" class="sync-status-info"></div>
-            <div id="backup-status"></div>
-            <div id="sync-status" class="sync-status"></div>
-        </section>
-
-        <section class="backup-list-section" id="backup-list-section">
-            <h2>Доступные бэкапы</h2>
-            <div id="backup-list-container" class="backup-list-container">
-                <p class="backup-empty">Загрузка списка бэкапов...</p>
-            </div>
+            <div id="sync-status-info" class="sync-status-info" style="margin-top:12px;"></div>
         </section>
 
         <footer>
@@ -168,6 +130,6 @@
         </footer>
     </div>
 
-    <script src="/static/js/main.js?v=5"></script>
+    <script src="/static/js/main.js?v=6"></script>
 </body>
 </html>

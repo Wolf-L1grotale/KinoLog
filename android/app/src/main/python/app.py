@@ -17,6 +17,9 @@ import time
 from dotenv import load_dotenv
 
 load_dotenv()
+_config_env = os.path.join(os.environ.get("KINOLOG_APP_PATH", os.getcwd()), "config", ".env")
+if os.path.exists(_config_env):
+    load_dotenv(_config_env, override=True)
 
 def _resolve_path(subdir):
     bundle_path = os.environ.get("KINOLOG_BUNDLE_PATH")
@@ -63,51 +66,41 @@ async def index(request: Request, type: str = "", status: str = ""):
 @app.get("/search", response_class=HTMLResponse)
 async def search_page(request: Request, q: str = "", type: str = "all"):
     results = []
-    api_status = await tmdb.get_api_status()
+    # Do not block page render on external service checks; UI loads status async.
+    api_status = {}
     search_performed = False
     error_message = None
+    search_errors = []
 
     if q:
         search_performed = True
-        any_api_available = any(info.get("available") for info in api_status.values())
-
-        if not any_api_available:
-            error_message = "Все API недоступны. Попробуйте ввести данные вручную."
-            results = await tmdb.search_titles_manual(q)
-        else:
-            if q.startswith("http"):
-                extracted = tmdb.extract_tmdb_id_from_url(q)
-                if extracted:
-                    tmdb_id, media_type = extracted
-                    if media_type == "anime":
-                        details = await tmdb.get_shikimori_details(tmdb_id)
-                    elif media_type == "kinopoisk":
-                        details = await kinopoisk.get_kinopoisk_details(tmdb_id)
-                    elif media_type == "kinorium":
-                        details = await kinorium.get_kinorium_details(tmdb_id)
-                        if not details:
-                            kp_results = await kinorium.search_kinorium(str(tmdb_id))
-                            details = kp_results[0] if kp_results else None
-                    else:
-                        details = None
-                    if details:
-                        results = [details]
-                    else:
-                        results = await tmdb.search_titles_manual(q)
-            elif type == "anime":
-                if api_status.get("shikimori", {}).get("available"):
-                    results = await tmdb.search_anime(q)
+        if q.startswith("http"):
+            extracted = tmdb.extract_tmdb_id_from_url(q)
+            if extracted:
+                tmdb_id, media_type = extracted
+                if media_type == "anime":
+                    details = await tmdb.get_shikimori_details(tmdb_id)
+                elif media_type == "kinopoisk":
+                    details = await kinopoisk.get_kinopoisk_details(tmdb_id)
+                elif media_type == "kinorium":
+                    details = await kinorium.get_kinorium_details(tmdb_id)
+                    if not details:
+                        kp_results = await kinorium.search_kinorium(str(tmdb_id))
+                        details = kp_results[0] if kp_results else None
+                else:
+                    details = None
+                if details:
+                    results = [details]
                 else:
                     results = await tmdb.search_titles_manual(q)
-            else:
-                results = await tmdb.search_titles(q, type)
-                if not results:
-                    results = await tmdb.search_titles_manual(q)
-
-    search_errors = []
-    for name, info in api_status.items():
-        if info.get("error"):
-            search_errors.append(f"{name}: {info['error']}")
+        elif type == "anime":
+            results = await tmdb.search_anime(q)
+            if not results:
+                results = await tmdb.search_titles_manual(q)
+        else:
+            results = await tmdb.search_titles(q, "multi" if type == "all" else type)
+            if not results:
+                results = await tmdb.search_titles_manual(q)
 
     return templates.TemplateResponse("search.html", {
         "request": request,
@@ -119,6 +112,22 @@ async def search_page(request: Request, q: str = "", type: str = "all"):
         "error_message": error_message,
         "search_errors": search_errors
     })
+
+
+@app.get("/sync", response_class=HTMLResponse)
+async def sync_page(request: Request):
+    backup_info = await backup.get_backup_status()
+    return templates.TemplateResponse("sync.html", {
+        "request": request,
+        "backup_info": backup_info
+    })
+
+
+@app.get("/api/status")
+async def api_status():
+    status = await tmdb.get_api_status()
+    return JSONResponse(content=status)
+
 
 @app.get("/add/preview", response_class=HTMLResponse)
 async def add_preview(
@@ -231,6 +240,19 @@ async def update_title(
         raise HTTPException(status_code=404, detail="Title not found")
     return RedirectResponse(url=f"/title/{tmdb_id}", status_code=303)
 
+@app.post("/title/{tmdb_id}/rating")
+async def set_personal_rating(tmdb_id: int, personal_rating: str = Form("")):
+    value = None
+    if personal_rating:
+        try:
+            value = max(1, min(10, float(personal_rating)))
+        except ValueError:
+            value = None
+    updated = await db.update_title(tmdb_id=tmdb_id, personal_rating=value)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Title not found")
+    return JSONResponse(content={"status": "ok", "personal_rating": value})
+
 @app.post("/title/{tmdb_id}/upload")
 async def upload_image(tmdb_id: int, image_type: str = Form(...), image: UploadFile = File(...)):
     content = await image.read()
@@ -253,11 +275,6 @@ async def delete_title(tmdb_id: int):
 async def api_search(q: str, type: str = "multi"):
     results = await tmdb.search_titles(q, type)
     return JSONResponse(content=results)
-
-@app.get("/api/status")
-async def api_status():
-    status = await tmdb.get_api_status()
-    return JSONResponse(content=status)
 
 @app.post("/api/backup")
 async def trigger_backup():
@@ -288,12 +305,98 @@ async def delete_backup(path: str = Form(...)):
 async def sync_status():
     import sync
     status = await sync.get_sync_status()
+    providers = await sync.get_provider_states()
+    active = providers.get("active", "dropbox")
+    state = await db.get_provider_state(active)
+    status["rev"] = state.get("remote_rev")
+    status["vault_id"] = state.get("vault_id")
+    status["provider"] = active
     return JSONResponse(content=status)
 
-@app.post("/api/sync")
-async def trigger_sync():
+@app.get("/api/sync/providers")
+async def sync_providers():
     import sync
-    result = await sync.force_sync()
+    return JSONResponse(content=await sync.get_provider_states())
+
+@app.post("/api/sync/provider")
+async def set_sync_provider(request: Request):
+    import sync
+    data = await request.json()
+    provider = (data.get("provider") or "dropbox").strip()
+    if provider not in ("dropbox", "webdav", "folder", "wifi"):
+        return JSONResponse(status_code=400, content={"error": "unknown provider"})
+    sync.set_active_provider(provider)
+    return JSONResponse(content=await sync.get_provider_states())
+
+@app.post("/api/sync/config/webdav")
+async def save_webdav_config(request: Request):
+    from sync_config import load_sync_config, save_sync_config
+    data = await request.json()
+    app_path = os.environ.get("KINOLOG_APP_PATH") or os.getcwd()
+    cfg = load_sync_config(app_path)
+    cfg["webdav_url"] = (data.get("url") or "").strip()
+    cfg["webdav_username"] = (data.get("username") or "").strip()
+    if data.get("password") is not None and data.get("password") != "":
+        cfg["webdav_password"] = data.get("password")
+    if data.get("clear_password"):
+        cfg["webdav_password"] = ""
+    save_sync_config(cfg, app_path)
+    return JSONResponse(content={"status": "success"})
+
+@app.post("/api/sync/config/folder")
+async def save_folder_config(request: Request):
+    from sync_config import load_sync_config, save_sync_config
+    data = await request.json()
+    app_path = os.environ.get("KINOLOG_APP_PATH") or os.getcwd()
+    cfg = load_sync_config(app_path)
+    cfg["folder_path"] = (data.get("path") or "").strip()
+    save_sync_config(cfg, app_path)
+    return JSONResponse(content={"status": "success"})
+
+@app.post("/api/sync")
+async def trigger_sync(request: Request = None):
+    import sync
+    provider = None
+    try:
+        if request is not None:
+            body = await request.body()
+            if body:
+                data = json.loads(body)
+                provider = data.get("provider")
+    except Exception:
+        provider = None
+    result = await sync.force_sync(provider=provider)
+    return JSONResponse(content=result)
+
+@app.post("/api/sync/overwrite")
+async def overwrite_cloud(request: Request = None):
+    import sync
+    provider = None
+    try:
+        if request is not None:
+            body = await request.body()
+            if body:
+                data = json.loads(body)
+                provider = data.get("provider")
+    except Exception:
+        provider = None
+    result = await sync.overwrite_cloud(provider=provider)
+    return JSONResponse(content=result)
+
+@app.post("/api/sync/delete-cloud")
+async def delete_cloud(request: Request):
+    import sync
+    data = await request.json()
+    provider = data.get("provider")
+    result = await sync.delete_cloud_copy(provider=provider)
+    return JSONResponse(content=result)
+
+@app.post("/api/sync/disconnect")
+async def disconnect_sync_provider(request: Request):
+    import sync
+    data = await request.json()
+    provider = data.get("provider") or "dropbox"
+    result = await sync.disconnect_provider(provider)
     return JSONResponse(content=result)
 
 @app.get("/api/stats")
@@ -525,6 +628,8 @@ async def save_config(request: Request):
         os.makedirs(os.path.dirname(env_path), exist_ok=True)
         with open(env_path, "w", encoding="utf-8") as f:
             f.write(env_content)
+        from dotenv import load_dotenv
+        load_dotenv(env_path, override=True)
         return JSONResponse(content={"status": "success"})
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)})

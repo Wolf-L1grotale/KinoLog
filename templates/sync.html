@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Синхронизация - KinoLog</title>
+    <link rel="stylesheet" href="/static/css/style.css?v=6">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>KinoLog</h1>
+            <p class="subtitle">Синхронизация и резервное копирование</p>
+        </header>
+
+        <nav>
+            <a href="/" class="nav-link">Главная</a>
+            <a href="/search" class="nav-link">Поиск</a>
+            <a href="/sync" class="nav-link active">Синхронизация</a>
+            <a href="/config" class="nav-link">Конфиг</a>
+        </nav>
+
+        <section class="backup-section">
+            <h2>Синхронизация и бэкапы</h2>
+            <p class="backup-hint" style="margin-bottom:12px;">Как в мобильной версии: выберите способ хранения. Независимая синхронизация ведётся через ревизии, контрольные суммы и HLC. Пустые стороны не перезаписывают данные.</p>
+
+            <div class="sync-providers" id="sync-providers">
+                <label class="sync-provider-option"><input type="radio" name="sync_provider" value="dropbox" onchange="selectSyncProvider('dropbox')"> <strong>Dropbox</strong> <span class="sync-provider-note">— облачное хранилище</span></label>
+                <label class="sync-provider-option"><input type="radio" name="sync_provider" value="webdav" onchange="selectSyncProvider('webdav')"> <strong>WebDAV</strong> <span class="sync-provider-note">— собственный сервер / Nextcloud</span></label>
+                <label class="sync-provider-option"><input type="radio" name="sync_provider" value="folder" onchange="selectSyncProvider('folder')"> <strong>Папка</strong> <span class="sync-provider-note">— локальная папка или сетевой диск</span></label>
+                <label class="sync-provider-option sync-provider-disabled"><input type="radio" name="sync_provider" value="wifi" disabled> <strong>Wi-Fi Sync</strong> <span class="sync-provider-note">— синхронизация по локальной сети (скоро)</span></label>
+            </div>
+
+            <div class="sync-provider-card" id="sync-provider-card">
+                <div class="sync-provider-card-header">
+                    <div>
+                        <div id="sync-provider-title" style="font-weight:600;">Dropbox</div>
+                        <div id="sync-provider-detail" class="backup-hint">Проверка...</div>
+                    </div>
+                    <div id="sync-provider-status-badge" class="sync-status-badge">...</div>
+                </div>
+
+                <div id="sync-provider-config-dropbox" class="sync-provider-config">
+                    <div class="dropbox-status-bar" id="dropbox-status-bar">
+                        <div class="dropbox-info">
+                            <span class="dropbox-icon">📦</span>
+                            <span id="dropbox-status-text">Проверка...</span>
+                        </div>
+                        <div id="dropbox-actions"></div>
+                    </div>
+                </div>
+
+                <div id="sync-provider-config-webdav" class="sync-provider-config" style="display:none;">
+                    <div class="sync-field"><label>URL (папка или полный путь к .zip)</label><input id="webdav-url" type="text" placeholder="https://cloud.example.com/remote.php/dav/files/user/KinoLog" style="width:100%;"></div>
+                    <div class="sync-field"><label>Логин</label><input id="webdav-username" type="text" style="width:100%;"></div>
+                    <div class="sync-field"><label>Пароль / пароль приложения</label><input id="webdav-password" type="password" style="width:100%;" placeholder="Оставьте пустым, чтобы не менять"></div>
+                    <div class="backup-buttons" style="margin-top:8px;">
+                        <button onclick="saveWebDavConfig()" class="btn btn-secondary">Сохранить WebDAV</button>
+                    </div>
+                </div>
+
+                <div id="sync-provider-config-folder" class="sync-provider-config" style="display:none;">
+                    <div class="sync-field"><label>Путь к папке (локальной или сетевой)</label><input id="folder-path" type="text" placeholder="D:\KinoLogSync или \\NAS\share\KinoLog" style="width:100%;"></div>
+                    <p class="backup-hint">В папке будет храниться файл <code>kinolog_sync.zip</code>.</p>
+                    <div class="backup-buttons" style="margin-top:8px;">
+                        <button onclick="saveFolderConfig()" class="btn btn-secondary">Сохранить папку</button>
+                    </div>
+                </div>
+
+                <div class="backup-buttons" style="margin-top:12px;">
+                    <button onclick="forceSync()" class="btn btn-primary" id="sync-btn">Синхронизировать</button>
+                    <button onclick="triggerBackup()" class="btn btn-secondary" id="backup-btn">Сделать бэкап сейчас</button>
+                    <button onclick="overwriteCloud()" class="btn btn-danger" id="overwrite-btn">Перезаписать облако</button>
+                    <button onclick="deleteCloudCopy()" class="btn btn-secondary" id="delete-cloud-btn">Удалить облачную копию</button>
+                    <button onclick="disconnectProvider()" class="btn btn-secondary" id="disconnect-provider-btn">Отключить</button>
+                </div>
+            </div>
+
+            <div id="sync-status-info" class="sync-status-info"></div>
+            <div id="backup-status"></div>
+            <div id="sync-status" class="sync-status"></div>
+        </section>
+
+        <section class="backup-list-section" id="backup-list-section">
+            <h2>Локальные резервные копии</h2>
+            <div class="backup-status-info">
+                {% if backup_info.last_backup %}
+                <div class="backup-detail">
+                    <span class="backup-label">Последний бэкап:</span>
+                    <span class="backup-value">{{ backup_info.last_backup[:16] if backup_info.last_backup else 'нет' }}</span>
+                </div>
+                <div class="backup-detail">
+                    <span class="backup-label">Статус:</span>
+                    <span class="backup-value {{ backup_info.status }}">{{ 'Успешно' if backup_info.status == 'success' else 'Ошибка' }}</span>
+                </div>
+                {% if backup_info.file_size %}
+                <div class="backup-detail">
+                    <span class="backup-label">Размер:</span>
+                    <span class="backup-value">{{ (backup_info.file_size / 1024 / 1024)|round(2) }} MB</span>
+                </div>
+                {% endif %}
+                {% else %}
+                <p class="backup-empty">Бэкапы ещё не выполнялись</p>
+                {% endif %}
+            </div>
+            <div id="backup-list" class="backup-list-container">
+                <p class="backup-empty">Загрузка списка бэкапов...</p>
+            </div>
+        </section>
+
+        <footer>
+            <p>KinoLog © 2026 | Powered by OMDb + KinoPoisk + Kinorium + Shikimori</p>
+        </footer>
+    </div>
+
+    <script src="/static/js/main.js?v=6"></script>
+</body>
+</html>

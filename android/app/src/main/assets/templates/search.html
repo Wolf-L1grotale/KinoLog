@@ -18,41 +18,15 @@
             <a href="/search" class="nav-link active">Поиск</a>
         </nav>
 
-        <section class="api-status-section">
-            <h3>Доступность сервисов</h3>
-            <div class="api-status-grid">
-                <div class="api-status-item {{ 'available' if api_status.get('omdb', {}).get('available') else 'unavailable' }}">
-                    <span class="status-dot"></span>
-                    <span>OMDb</span>
-                </div>
-                <div class="api-status-item {{ 'available' if api_status.get('shikimori', {}).get('available') else 'unavailable' }}">
-                    <span class="status-dot"></span>
-                    <span>Shikimori</span>
-                </div>
-                <div class="api-status-item {{ 'available' if api_status.get('kinopoisk', {}).get('available') else 'unavailable' }}">
-                    <span class="status-dot"></span>
-                    <span>KinoPoisk</span>
-                </div>
-                <div class="api-status-item {{ 'available' if api_status.get('kinorium', {}).get('available') else 'unavailable' }}">
-                    <span class="status-dot"></span>
-                    <span>Kinorium</span>
-                </div>
+        <section class="api-status-section" id="api-status-section">
+            <h3>Доступность сервисов <span id="api-status-loading" style="font-size:0.8em;color:#999;font-weight:normal;">(проверка...)</span></h3>
+            <div class="api-status-grid" id="api-status-grid">
+                <div class="api-status-item unavailable" data-service="omdb"><span class="status-dot"></span><span>OMDb</span></div>
+                <div class="api-status-item unavailable" data-service="shikimori"><span class="status-dot"></span><span>Shikimori</span></div>
+                <div class="api-status-item unavailable" data-service="kinopoisk"><span class="status-dot"></span><span>KinoPoisk</span></div>
+                <div class="api-status-item unavailable" data-service="kinorium"><span class="status-dot"></span><span>Kinorium</span></div>
             </div>
-            {% set errors = [] %}
-            {% for name, info in api_status.items() %}
-                {% if info and info.get('error') %}
-                    {% set _ = errors.append((name, info.error)) %}
-                {% endif %}
-            {% endfor %}
-            {% if errors %}
-            <div class="api-errors">
-                {% for name, error in errors %}
-                <div class="api-error-item">
-                    <strong>{{ name }}:</strong> {{ error }}
-                </div>
-                {% endfor %}
-            </div>
-            {% endif %}
+            <div class="api-errors" id="api-errors" style="display:none;"></div>
         </section>
 
         <section class="search-section">
@@ -168,7 +142,7 @@
         </footer>
     </div>
 
-    <script src="/static/js/main.js"></script>
+    <script src="/static/js/main.js?v=6"></script>
     <script>
         function toggleManualFields(select) {
             var form = select.closest('form');
@@ -177,6 +151,31 @@
                 seriesFields.style.display = select.value === 'movie' ? 'none' : 'block';
             }
         }
+        async function loadApiStatus() {
+            const loading = document.getElementById('api-status-loading');
+            const grid = document.getElementById('api-status-grid');
+            const errorsEl = document.getElementById('api-errors');
+            try {
+                const resp = await fetch('/api/status');
+                const data = await resp.json();
+                ['omdb','shikimori','kinopoisk','kinorium'].forEach(name => {
+                    const item = grid.querySelector(`[data-service="${name}"]`);
+                    if (!item) return;
+                    const ok = data[name] && data[name].available;
+                    item.classList.toggle('available', !!ok);
+                    item.classList.toggle('unavailable', !ok);
+                });
+                const errors = [];
+                Object.entries(data).forEach(([name, info]) => { if (info && info.error) errors.push(`<div class="api-error-item"><strong>${name}:</strong> ${info.error}</div>`); });
+                if (errors.length) { errorsEl.style.display='block'; errorsEl.innerHTML = errors.join(''); }
+                else { errorsEl.style.display='none'; errorsEl.innerHTML=''; }
+            } catch (e) {
+                if (errorsEl) { errorsEl.style.display='block'; errorsEl.innerHTML = '<div class="api-error-item">Не удалось проверить статус сервисов</div>'; }
+            } finally {
+                if (loading) loading.style.display = 'none';
+            }
+        }
+        document.addEventListener('DOMContentLoaded', loadApiStatus);
     </script>
 </body>
 </html>

@@ -81,6 +81,8 @@ def start_server(port, app_path, db_path):
         @app.get("/search", response_class=HTMLResponse)
         async def search_page(request: Request, q: str = "", type: str = "all"):
             results = []
+            # Do not block page render on external service checks; UI loads status async.
+            api_status = {}
             search_performed = False
             error_message = None
             search_errors = []
@@ -103,15 +105,28 @@ def start_server(port, app_path, db_path):
                         else:
                             results = await tmdb.search_titles_manual(q)
                 else:
-                    results = await tmdb.search_titles(q, type)
+                    results = await tmdb.search_titles(q, "multi" if type == "all" else type)
                     if not results:
                         results = await tmdb.search_titles_manual(q)
             return templates.TemplateResponse("search.html", {
                 "request": request, "query": q, "results": results,
-                "content_type": type, "api_status": {},
+                "content_type": type, "api_status": api_status,
                 "search_performed": search_performed,
                 "error_message": error_message, "search_errors": search_errors
             })
+
+        @app.get("/sync", response_class=HTMLResponse)
+        async def sync_page(request: Request):
+            backup_info = await backup.get_backup_status()
+            return templates.TemplateResponse("sync.html", {
+                "request": request,
+                "backup_info": backup_info
+            })
+
+        @app.get("/api/status")
+        async def api_status():
+            status = await tmdb.get_api_status()
+            return JSONResponse(content=status)
 
         @app.get("/add/preview", response_class=HTMLResponse)
         async def add_preview(
@@ -180,6 +195,17 @@ def start_server(port, app_path, db_path):
                 current_season=current_season, current_episode=current_episode, notes=notes
             )
             return RedirectResponse(url=f"/title/{tmdb_id}", status_code=303)
+
+        @app.post("/title/{tmdb_id}/rating")
+        async def set_personal_rating(tmdb_id: int, personal_rating: str = Form("")):
+            value = None
+            if personal_rating:
+                try:
+                    value = max(1, min(10, float(personal_rating)))
+                except ValueError:
+                    value = None
+            await db.update_title(tmdb_id=tmdb_id, personal_rating=value)
+            return JSONResponse(content={"status": "ok", "personal_rating": value})
 
         @app.post("/title/{tmdb_id}/upload")
         async def upload_image(tmdb_id: int, image_type: str = Form(...), image: UploadFile = File(...)):
@@ -290,14 +316,99 @@ def start_server(port, app_path, db_path):
 
         @app.get("/api/sync/status")
         async def sync_status():
-            from database import get_sync_status as db_get_sync_status
-            status = await db_get_sync_status()
+            import sync
+            status = await sync.get_sync_status()
+            providers = await sync.get_provider_states()
+            active = providers.get("active", "dropbox")
+            state = await db.get_provider_state(active)
+            status["rev"] = state.get("remote_rev")
+            status["vault_id"] = state.get("vault_id")
+            status["provider"] = active
             return JSONResponse(content=status)
 
-        @app.post("/api/sync")
-        async def trigger_sync():
+        @app.get("/api/sync/providers")
+        async def sync_providers():
             import sync
-            result = await sync.force_sync(db_path)
+            return JSONResponse(content=await sync.get_provider_states())
+
+        @app.post("/api/sync/provider")
+        async def set_sync_provider(request: Request):
+            import sync
+            data = await request.json()
+            provider = (data.get("provider") or "dropbox").strip()
+            if provider not in ("dropbox", "webdav", "folder", "wifi"):
+                return JSONResponse(status_code=400, content={"error": "unknown provider"})
+            sync.set_active_provider(provider)
+            return JSONResponse(content=await sync.get_provider_states())
+
+        @app.post("/api/sync/config/webdav")
+        async def save_webdav_config(request: Request):
+            from sync_config import load_sync_config, save_sync_config
+            data = await request.json()
+            cfg = load_sync_config(app_path)
+            cfg["webdav_url"] = (data.get("url") or "").strip()
+            cfg["webdav_username"] = (data.get("username") or "").strip()
+            if data.get("password") is not None and data.get("password") != "":
+                cfg["webdav_password"] = data.get("password")
+            # allow explicit clear
+            if data.get("clear_password"):
+                cfg["webdav_password"] = ""
+            save_sync_config(cfg, app_path)
+            return JSONResponse(content={"status": "success"})
+
+        @app.post("/api/sync/config/folder")
+        async def save_folder_config(request: Request):
+            from sync_config import load_sync_config, save_sync_config
+            data = await request.json()
+            cfg = load_sync_config(app_path)
+            cfg["folder_path"] = (data.get("path") or "").strip()
+            save_sync_config(cfg, app_path)
+            return JSONResponse(content={"status": "success"})
+
+        @app.post("/api/sync")
+        async def trigger_sync(request: Request = None):
+            import sync
+            provider = None
+            try:
+                if request is not None:
+                    body = await request.body()
+                    if body:
+                        data = json.loads(body)
+                        provider = data.get("provider")
+            except Exception:
+                provider = None
+            result = await sync.force_sync(db_path, provider=provider)
+            return JSONResponse(content=result)
+
+        @app.post("/api/sync/overwrite")
+        async def overwrite_cloud(request: Request = None):
+            import sync
+            provider = None
+            try:
+                if request is not None:
+                    body = await request.body()
+                    if body:
+                        data = json.loads(body)
+                        provider = data.get("provider")
+            except Exception:
+                provider = None
+            result = await sync.overwrite_cloud(db_path, provider=provider)
+            return JSONResponse(content=result)
+
+        @app.post("/api/sync/delete-cloud")
+        async def delete_cloud(request: Request):
+            import sync
+            data = await request.json()
+            provider = data.get("provider")
+            result = await sync.delete_cloud_copy(provider=provider)
+            return JSONResponse(content=result)
+
+        @app.post("/api/sync/disconnect")
+        async def disconnect_sync_provider(request: Request):
+            import sync
+            data = await request.json()
+            provider = data.get("provider") or "dropbox"
+            result = await sync.disconnect_provider(provider)
             return JSONResponse(content=result)
 
         @app.post("/api/restart")
@@ -502,6 +613,8 @@ def start_server(port, app_path, db_path):
                 os.makedirs(os.path.dirname(env_path), exist_ok=True)
                 with open(env_path, "w", encoding="utf-8") as f:
                     f.write(env_content)
+                from dotenv import load_dotenv
+                load_dotenv(env_path, override=True)
                 return JSONResponse(content={"status": "success"})
             except Exception as e:
                 return JSONResponse(content={"status": "error", "message": str(e)})

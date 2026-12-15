@@ -6,11 +6,20 @@ import io
 import hashlib
 import shutil
 import tempfile
+import asyncio
+import platform
+import socket
+import uuid
 import aiosqlite
 from datetime import datetime, timezone
 from pathlib import Path
 import database as db
-import dropbox_auth
+
+from sync_config import get_active_provider, set_active_provider as _set_active_provider, load_sync_config
+from sync_backends import (
+    SYNC_FILE_NAME, SYNC_PATH, CloudConflictError,
+    DropboxBackend, WebDavBackend, FolderBackend, get_backend, provider_title,
+)
 
 try:
     from timezone_utils import now_iso
@@ -18,8 +27,10 @@ except ImportError:
     def now_iso():
         return datetime.now(timezone.utc).isoformat()
 
-SYNC_FILE_NAME = "kinolog_sync.zip"
 SYNC_STATE_FILE = "sync_state.json"
+
+# Serializes sync runs (analogue of @Synchronized in the mobile client).
+_sync_lock = asyncio.Lock()
 
 
 def _get_app_path():
@@ -31,6 +42,8 @@ def get_sync_state_path():
 
 
 def load_sync_state():
+    """Legacy JSON state. Kept for reading old installations; the sync logic
+    itself now uses the provider_state/sync_state tables."""
     path = get_sync_state_path()
     if os.path.exists(path):
         with open(path, "r") as f:
@@ -54,7 +67,68 @@ def calculate_db_hash(db_path=None):
     return h.hexdigest()
 
 
-def create_sync_zip(db_path=None):
+# ---------------------------------------------------------------------------
+# Logical content checksum - byte-for-byte port of mobile ContentHash.kt.
+# Excludes id/created_at/updated_at/local_* paths so two devices merged to the
+# same logical state produce the same value.
+# ---------------------------------------------------------------------------
+
+NULL = "\x00"
+SEP = "\x01"
+
+
+def _text(v):
+    return NULL if v is None else str(v)
+
+
+def _text_default(v, default):
+    return default if v is None else str(v)
+
+
+def _int(v):  # Kotlin: getInt()/getLong() on NULL -> 0
+    return "0" if v is None else str(int(v))
+
+
+def _double(v):  # Kotlin: Double?.toString() -> "8.0", "7.5"
+    if v is None:
+        return NULL
+    f = float(v)
+    return f"{f:.1f}" if f == int(f) else repr(f)
+
+
+def content_hash(rows):
+    md = hashlib.md5()
+    for r in sorted(rows, key=lambda x: int(x["tmdb_id"])):
+        fields = [
+            str(int(r["tmdb_id"])),
+            _text(r.get("imdb_id")),
+            _text(r.get("title")),
+            _text(r.get("original_title")),
+            _text_default(r.get("media_type"), "movie"),
+            _text(r.get("poster_path")),
+            _text(r.get("backdrop_path")),
+            _text(r.get("overview")),
+            _text(r.get("release_date")),
+            _double(r.get("vote_average")),
+            _text_default(r.get("current_status"), "watching"),
+            _int(r.get("current_season")),
+            _int(r.get("current_episode")),
+            _int(r.get("total_seasons")),
+            _int(r.get("total_episodes")),
+            _text(r.get("notes")),
+            _double(r.get("personal_rating")),
+            _int(r.get("hlc_time")),
+            _int(r.get("hlc_counter")),
+            _text_default(r.get("device_id"), ""),
+            _text(r.get("deleted_at")),
+        ]
+        md.update(SEP.join(fields).encode("utf-8"))
+        md.update(b"\n")
+    return md.hexdigest()
+
+
+def create_sync_zip(db_path=None, fingerprint=None, vault_id=None,
+                    base_rev=None, account_name="", provider="dropbox"):
     db_path = db_path or db.DATABASE_PATH
     covers_dir = os.path.join(_get_app_path(), "static", "covers")
 
@@ -65,15 +139,48 @@ def create_sync_zip(db_path=None):
             for img_file in Path(covers_dir).glob("*.jpg"):
                 zipf.write(img_file, f"covers/{img_file.name}")
 
+        from hlc import _state_path, get_device_id
+        hlc_path = _state_path()
+        if os.path.exists(hlc_path):
+            zipf.write(hlc_path, "hlc_state.json")
+
+        db_hash = calculate_db_hash(db_path)
         metadata = {
             "timestamp": time.time(),
             "device_time": now_iso(),
-            "db_hash": calculate_db_hash(db_path)
+            "db_hash": db_hash,
         }
+        # Enpass-style block. Older clients ignore it; newer ones use it to
+        # decide which side changed without transferring the whole vault.
+        sync_info = {
+            "vault_id": vault_id or uuid.uuid4().hex,
+            "sync_type": provider,
+            "device_id": get_device_id(),
+            "last_modified_time": now_iso(),
+            "last_modified_device": socket.gethostname() or platform.node() or "desktop",
+            "last_modified_by_user": account_name or "",
+            "checksum": fingerprint or "",
+            "db_hash": db_hash,
+        }
+        if base_rev is not None:
+            sync_info["revision"] = base_rev
+        metadata["sync_info"] = sync_info
         zipf.writestr("metadata.json", json.dumps(metadata))
 
     buf.seek(0)
     return buf.read()
+
+
+def parse_sync_info(zip_bytes):
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zipf:
+            if "metadata.json" not in zipf.namelist():
+                return {}
+            metadata = json.loads(zipf.read("metadata.json").decode("utf-8"))
+            info = metadata.get("sync_info")
+            return info if isinstance(info, dict) else {}
+    except Exception:
+        return {}
 
 
 def restore_from_sync_zip(db_path, zip_bytes):
@@ -106,10 +213,31 @@ async def _read_remote_titles(remote_db_path):
         await conn.close()
 
 
+def _hlc(row):
+    return (
+        row.get("hlc_time") or 0,
+        row.get("hlc_counter") or 0,
+        row.get("device_id") or "",
+    )
+
+
 async def merge_databases_from_zip(local_db_path, zip_bytes):
+    """Merge the cloud DB into the local DB using HLC last-writer-wins.
+
+    Deletions propagate only through explicit `deleted_at` tombstones; a title
+    missing from the remote copy is NOT treated as deleted.
+    """
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zipf:
         if "kinolog.db" not in zipf.namelist():
-            return {"inserted": 0, "updated": 0, "deleted": 0}
+            return {"inserted": 0, "updated": 0, "deleted": 0, "remote_fingerprint": ""}
+
+        if "hlc_state.json" in zipf.namelist():
+            try:
+                remote_hlc = json.loads(zipf.read("hlc_state.json"))
+                from hlc import update_from
+                update_from(remote_hlc.get("last_hlc_time", 0), remote_hlc.get("last_counter", 0))
+            except Exception:
+                pass
 
         tmp_dir = tempfile.mkdtemp()
         try:
@@ -119,92 +247,49 @@ async def merge_databases_from_zip(local_db_path, zip_bytes):
                     dst.write(src.read())
 
             remote_titles = await _read_remote_titles(remote_db_path)
+            remote_fingerprint = content_hash(
+                [r for r in remote_titles if r.get("tmdb_id")]
+            )
 
             inserted = 0
             updated = 0
             deleted = 0
 
-            remote_tmdb_ids = set()
+            from hlc import compare as hlc_compare, update_from
 
             for r in remote_titles:
                 tmdb_id = r.get("tmdb_id")
                 if not tmdb_id:
                     continue
 
-                remote_tmdb_ids.add(tmdb_id)
-                deleted_at = r.get("deleted_at")
-
-                if deleted_at:
-                    local = await db.get_title_any(tmdb_id)
-                    if local:
-                        async with aiosqlite.connect(local_db_path) as ldb:
-                            await ldb.execute(
-                                "UPDATE titles SET deleted_at = ?, updated_at = ? WHERE tmdb_id = ?",
-                                (deleted_at, deleted_at, tmdb_id)
-                            )
-                            await ldb.commit()
-                        deleted += 1
-                    continue
-
                 local = await db.get_title_any(tmdb_id)
+                r_hlc = _hlc(r)
+
+                if r.get("deleted_at"):
+                    # Explicit tombstone: deletion wins ties against a live
+                    # row, but a newer local edit keeps the title alive.
+                    if local is not None:
+                        cmp = hlc_compare(r_hlc, _hlc(local))
+                        should_apply = cmp >= 0 if not local.get("deleted_at") else cmp > 0
+                        if should_apply:
+                            await db.apply_remote_title(r)
+                            update_from(r_hlc[0], r_hlc[1])
+                            if not local.get("deleted_at"):
+                                deleted += 1
+                    continue
 
                 if local is None:
-                    await db.add_title(
-                        tmdb_id=tmdb_id,
-                        title=r.get("title", ""),
-                        original_title=r.get("original_title", ""),
-                        media_type=r.get("media_type", "movie"),
-                        poster_path=r.get("poster_path", ""),
-                        backdrop_path=r.get("backdrop_path", ""),
-                        overview=r.get("overview", ""),
-                        release_date=r.get("release_date", ""),
-                        vote_average=r.get("vote_average", 0),
-                        total_seasons=r.get("total_seasons", 0),
-                        total_episodes=r.get("total_episodes", 0),
-                        local_poster_path=r.get("local_poster_path", ""),
-                        local_backdrop_path=r.get("local_backdrop_path", ""),
-                        imdb_id=r.get("imdb_id", ""),
-                    )
-                    await db.update_title(
-                        tmdb_id=tmdb_id,
-                        current_status=r.get("current_status", "watching"),
-                        current_season=r.get("current_season", 1),
-                        current_episode=r.get("current_episode", 1),
-                        notes=r.get("notes", ""),
-                    )
+                    await db.apply_remote_title(r)
+                    update_from(r_hlc[0], r_hlc[1])
                     inserted += 1
-                elif local.get("deleted_at"):
                     continue
-                else:
-                    r_ts = str(r.get("updated_at") or "")
-                    l_ts = str(local.get("updated_at") or "")
-                    if r_ts > l_ts:
-                        await db.update_title(
-                            tmdb_id=tmdb_id,
-                            current_status=r.get("current_status", local.get("current_status", "watching")),
-                            current_season=r.get("current_season", local.get("current_season", 1)),
-                            current_episode=r.get("current_episode", local.get("current_episode", 1)),
-                            notes=r.get("notes", local.get("notes", "")),
-                        )
-                        updated += 1
 
-            all_local = await db.get_all_titles_including_deleted()
-            for local_title in all_local:
-                local_tmdb_id = local_title.get("tmdb_id")
-                if local_tmdb_id and local_tmdb_id not in remote_tmdb_ids:
-                    if not local_title.get("deleted_at"):
-                        try:
-                            from timezone_utils import now_iso
-                            now = now_iso()
-                        except ImportError:
-                            now = datetime.now().isoformat()
-                        async with aiosqlite.connect(local_db_path) as ldb:
-                            await ldb.execute(
-                                "UPDATE titles SET deleted_at = ?, updated_at = ? WHERE tmdb_id = ?",
-                                (now, now, local_tmdb_id)
-                            )
-                            await ldb.commit()
-                        deleted += 1
+                # A newer live remote row replaces the local one and also
+                # resurrects a local tombstone.
+                if hlc_compare(r_hlc, _hlc(local)) > 0:
+                    await db.apply_remote_title(r)
+                    update_from(r_hlc[0], r_hlc[1])
+                    updated += 1
 
             covers_dir = os.path.join(_get_app_path(), "static", "covers")
             os.makedirs(covers_dir, exist_ok=True)
@@ -217,226 +302,288 @@ async def merge_databases_from_zip(local_db_path, zip_bytes):
                             with open(cover_path, "wb") as dst:
                                 dst.write(src.read())
 
-            return {"inserted": inserted, "updated": updated, "deleted": deleted}
+            return {
+                "inserted": inserted,
+                "updated": updated,
+                "deleted": deleted,
+                "remote_fingerprint": remote_fingerprint,
+            }
         except Exception as e:
-            return {"inserted": 0, "updated": 0, "deleted": 0, "error": str(e)}
+            return {"inserted": 0, "updated": 0, "deleted": 0,
+                    "remote_fingerprint": "", "error": str(e)}
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+# Compatibility shim (used by old code paths / tests that monkeypatch).
 async def get_dropbox_client(db_path=None):
-    tokens = await db.get_dropbox_tokens()
-    if not tokens:
-        return None
+    backend = await DropboxBackend.create()
+    return backend.dbx if backend else None
 
-    access_token = tokens["access_token"]
-    refresh_token = tokens["refresh_token"]
-    expires_at = tokens.get("expires_at")
 
-    if dropbox_auth.is_token_expired(expires_at):
+async def _resolve_backend(provider, app_path):
+    # Backward compat: tests monkeypatch get_dropbox_client() to return a fake client.
+    if provider == "dropbox":
+        # If get_dropbox_client was monkeypatched, honor it.
         try:
-            new_data = dropbox_auth.refresh_access_token(refresh_token)
-            access_token = new_data["access_token"]
-            new_expires_in = new_data.get("expires_in", 0)
-            new_expires_at = time.time() + new_expires_in if new_expires_in else None
-            if "refresh_token" in new_data:
-                refresh_token = new_data["refresh_token"]
-            await db.update_dropbox_access_token(access_token, new_expires_at)
-        except Exception:
-            return None
-
-    return dropbox_auth.get_dropbox_client(access_token)
+            dbx = await get_dropbox_client(db.DATABASE_PATH)
+        except TypeError:
+            dbx = await get_dropbox_client()
+        if dbx is not None:
+            # if it's our real backend client, also try to preserve account name
+            tokens = await db.get_dropbox_tokens()
+            return DropboxBackend(dbx, (tokens or {}).get("account_name"))
+    return await get_backend(provider, app_path)
 
 
-async def upload_sync_file(dbx, db_path=None):
+def _merge_message(merge, base):
+    if not merge or merge.get("error"):
+        return base
+    inserted = merge.get("inserted", 0)
+    updated = merge.get("updated", 0)
+    deleted = merge.get("deleted", 0)
+    if inserted == 0 and updated == 0 and deleted == 0:
+        return base
+    parts = []
+    if inserted > 0:
+        parts.append(f"Добавлено: {inserted}")
+    if updated > 0:
+        parts.append(f"Обновлено: {updated}")
+    if deleted > 0:
+        parts.append(f"Удалено: {deleted}")
+    return ", ".join(parts)
+
+
+async def _remember(provider, state, vault_id, remote_id, meta, fingerprint, account_name):
+    await db.save_provider_state({
+        "provider": provider,
+        "vault_id": vault_id,
+        "remote_id": remote_id or state.get("remote_id"),
+        "remote_rev": (meta.rev if meta else None) or state.get("remote_rev"),
+        "remote_hash": (meta.content_hash if meta else None) or state.get("remote_hash"),
+        "remote_modified": (meta.server_modified if meta else None) or state.get("remote_modified"),
+        "local_fingerprint": fingerprint,
+        "last_sync_time": now_iso(),
+        "account_name": account_name or state.get("account_name"),
+        "config_json": state.get("config_json") or "{}",
+    })
+
+
+async def _perform_sync_once(db_path, backend, provider, sync_type, force_upload, account_name):
+    state = await db.get_provider_state(provider)
+    local_fp = await db.content_fingerprint()
+    local_dirty = (
+        state.get("local_fingerprint") is None
+        or state.get("local_fingerprint") != local_fp
+    )
+    # Shared identity of the vault in the cloud (adopted from the cloud copy).
+    cloud_vault_id = state.get("remote_id") or state.get("vault_id")
+
+    if force_upload:
+        zip_bytes = create_sync_zip(db_path, local_fp, cloud_vault_id,
+                                    base_rev=None, account_name=account_name, provider=provider)
+        meta = await backend.upload(zip_bytes, None)
+        await _remember(provider, state, cloud_vault_id, cloud_vault_id, meta, local_fp, account_name)
+        msg = "Локальные данные загружены в облако (перезапись)"
+        await db.log_sync(sync_type, "uploaded", msg, local_fp, meta.content_hash)
+        return {"action": "uploaded", "message": msg}
+
+    remote_meta = await backend.get_remote_meta()
+    if remote_meta is None:
+        # Cloud empty / file missing -> upload the local copy.
+        zip_bytes = create_sync_zip(db_path, local_fp, cloud_vault_id,
+                                    base_rev=None, account_name=account_name, provider=provider)
+        meta = await backend.upload(zip_bytes, None)
+        await _remember(provider, state, cloud_vault_id, cloud_vault_id, meta, local_fp, account_name)
+        msg = "Данные загружены в облако"
+        await db.log_sync(sync_type, "uploaded", msg, local_fp, meta.content_hash)
+        return {"action": "uploaded", "message": msg}
+
+    remote_changed = (
+        state.get("remote_rev") is None
+        or state.get("remote_rev") != remote_meta.rev
+    )
+
+    if not remote_changed and not local_dirty:
+        await _remember(provider, state, cloud_vault_id, state.get("remote_id"), remote_meta, local_fp, account_name)
+        await db.log_sync(sync_type, "up_to_date", "Данные актуальны",
+                          local_fp, remote_meta.content_hash)
+        return {"action": "up_to_date", "message": "Данные актуальны"}
+
+    if not remote_changed and local_dirty:
+        zip_bytes = create_sync_zip(db_path, local_fp, cloud_vault_id,
+                                    base_rev=remote_meta.rev,
+                                    account_name=account_name, provider=provider)
+        meta = await backend.upload(zip_bytes, remote_meta.rev)
+        await _remember(provider, state, cloud_vault_id, cloud_vault_id, meta, local_fp, account_name)
+        msg = "Изменения загружены в облако"
+        await db.log_sync(sync_type, "uploaded", msg, local_fp, meta.content_hash)
+        return {"action": "uploaded", "message": msg}
+
+    # Cloud changed -> fetch, verify identity, merge, upload only if needed.
+    remote_zip = await backend.download()
+    if remote_zip is None:
+        raise RuntimeError("Не удалось скачать облачную копию")
+    info = parse_sync_info(remote_zip)
+
+    if (state.get("remote_id") and info.get("vault_id")
+            and state.get("remote_id") != info.get("vault_id")):
+        msg = "Облачная копия принадлежит другому хранилищу (REMOTE ID NOT MATCHING)"
+        await db.log_sync(sync_type, "conflict", msg, local_fp, remote_meta.content_hash)
+        return {"action": "conflict", "message": msg}
+
+    merge = await merge_databases_from_zip(db_path, remote_zip)
+    merged_fp = await db.content_fingerprint()
+    remote_fp = info.get("checksum") or merge.get("remote_fingerprint") or ""
+    need_upload = local_dirty or not remote_fp or remote_fp != merged_fp
+    # Adopt the cloud vault id so every device advertises the same identity.
+    vault_id = info.get("vault_id") or cloud_vault_id
+
+    final_meta = remote_meta
+    if need_upload:
+        zip_bytes = create_sync_zip(db_path, merged_fp, vault_id,
+                                    base_rev=remote_meta.rev,
+                                    account_name=account_name, provider=provider)
+        final_meta = await backend.upload(zip_bytes, remote_meta.rev)
+    await _remember(provider, state, vault_id, vault_id, final_meta, merged_fp, account_name)
+
+    base = "Данные синхронизированы" if need_upload else "Данные обновлены из облака"
+    msg = _merge_message(merge, base)
+    await db.log_sync(sync_type, "synced", msg, merged_fp, final_meta.content_hash)
+    return {"action": "synced" if need_upload else "downloaded", "message": msg}
+
+
+async def perform_sync(db_path, force_upload=False, sync_type="manual", provider=None):
     db_path = db_path or db.DATABASE_PATH
-    zip_bytes = create_sync_zip(db_path)
+    provider = provider or get_active_provider(_get_app_path())
+    if provider == "wifi":
+        return {"action": "none", "message": "Wi-Fi Sync пока недоступен на десктопе"}
+    async with _sync_lock:
+        backend = await _resolve_backend(provider, _get_app_path())
+        if not backend or not backend.is_connected():
+            await db.log_sync(sync_type, "skipped", f"{provider_title(provider)} не подключён")
+            return {"action": "none", "message": f"{provider_title(provider)} не подключён"}
 
-    try:
-        dbx.files_upload(zip_bytes, f"/{SYNC_FILE_NAME}", mode="overwrite")
+        account_name = backend.account_label() or ""
 
-        state = load_sync_state()
-        state["last_sync_time"] = time.time()
-        state["local_hash"] = calculate_db_hash(db_path)
-        save_sync_state(state)
-
-        return {"status": "success", "message": "Данные загружены в облако"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-
-async def download_sync_file(dbx):
-    try:
-        result = dbx.files_download(f"/{SYNC_FILE_NAME}")
-        if hasattr(result, "content"):
-            return result.content
-        _, res = result
-        return res.content
-    except Exception:
-        return None
+        attempt = 0
+        while True:
+            try:
+                return await _perform_sync_once(
+                    db_path, backend, provider, sync_type, force_upload, account_name
+                )
+            except CloudConflictError:
+                # The cloud copy changed under us; re-read and merge once more.
+                attempt += 1
+                if attempt >= 2:
+                    msg = "Облачная копия изменилась во время синхронизации. Повторите позже."
+                    await db.log_sync(sync_type, "conflict", msg)
+                    return {"action": "conflict", "message": msg}
+            except Exception as e:
+                await db.log_sync(sync_type, "error", str(e))
+                return {"action": "error", "message": f"Ошибка синхронизации: {e}"}
 
 
 async def sync_on_startup(db_path):
-    state = load_sync_state()
-    local_hash = calculate_db_hash(db_path)
-    was_launched_before = state.get("last_sync_time") is not None
-
-    dbx = await get_dropbox_client(db_path)
-    if not dbx:
-        await db.log_sync("startup", "skipped", "Dropbox не подключён")
-        return {"action": "none", "message": "Dropbox не подключён"}
-
-    remote_data = await download_sync_file(dbx)
-
-    if not remote_data:
-        if not was_launched_before:
-            result = await upload_sync_file(dbx, db_path)
-            await db.log_sync("startup", "uploaded", result.get("message", "Данные загружены"),
-                             calculate_db_hash(db_path))
-            return {"action": "uploaded", "message": result.get("message", "Данные загружены")}
-        await db.log_sync("startup", "up_to_date", "Данные актуальны", local_hash)
-        return {"action": "up_to_date", "message": "Данные актуальны"}
-
-    merge_result = await merge_databases_from_zip(db_path, remote_data)
-
-    state = load_sync_state()
-    state["last_sync_time"] = time.time()
-    state["local_hash"] = calculate_db_hash(db_path)
-    save_sync_state(state)
-
-    await upload_sync_file(dbx, db_path)
-
-    if merge_result and not merge_result.get("error"):
-        ins = merge_result['inserted']
-        upd = merge_result['updated']
-        del_count = merge_result.get('deleted', 0)
-        if ins == 0 and upd == 0 and del_count == 0:
-            msg = "Данные актуальны"
-        else:
-            parts = []
-            if ins > 0:
-                parts.append(f"Добавлено: {ins}")
-            if upd > 0:
-                parts.append(f"Обновлено: {upd}")
-            if del_count > 0:
-                parts.append(f"Удалено: {del_count}")
-            msg = ", ".join(parts)
-    else:
-        msg = "Данные синхронизированы"
-
-    await db.log_sync("startup", "synced", msg, calculate_db_hash(db_path))
-    return {"action": "synced", "message": msg}
+    return await perform_sync(db_path, sync_type="startup")
 
 
-async def sync_after_connect(db_path):
-    dbx = await get_dropbox_client(db_path)
-    if not dbx:
-        return {"action": "none", "message": "Dropbox не подключён"}
-
-    remote_data = await download_sync_file(dbx)
-    if remote_data:
-        merge_result = await merge_databases_from_zip(db_path, remote_data)
-
-        state = load_sync_state()
-        state["last_sync_time"] = time.time()
-        state["local_hash"] = calculate_db_hash(db_path)
-        save_sync_state(state)
-
-        await upload_sync_file(dbx, db_path)
-
-        if merge_result and not merge_result.get("error"):
-            ins = merge_result['inserted']
-            upd = merge_result['updated']
-            del_count = merge_result.get('deleted', 0)
-            if ins == 0 and upd == 0 and del_count == 0:
-                msg = "Данные актуальны"
-            else:
-                parts = []
-                if ins > 0:
-                    parts.append(f"Добавлено: {ins}")
-                if upd > 0:
-                    parts.append(f"Обновлено: {upd}")
-                if del_count > 0:
-                    parts.append(f"Удалено: {del_count}")
-                msg = ", ".join(parts)
-        else:
-            msg = "Данные синхронизированы"
-        await db.log_sync("connect", "restored", msg, calculate_db_hash(db_path))
-        return {"action": "restored", "message": msg}
-
-    result = await upload_sync_file(dbx, db_path)
-    await db.log_sync("connect", "uploaded", result.get("message", "Данные загружены"),
-                     calculate_db_hash(db_path))
-    return {"action": "uploaded", "message": result.get("message", "Данные загружены")}
+async def sync_after_connect(db_path, provider="dropbox"):
+    return await perform_sync(db_path, sync_type="connect", provider=provider)
 
 
-async def force_sync(db_path=None):
-    db_path = db_path or db.DATABASE_PATH
-    try:
-        dbx = await get_dropbox_client(db_path)
-        if not dbx:
-            await db.log_sync("manual", "skipped", "Dropbox не подключён")
-            return {"action": "none", "message": "Dropbox не подключён"}
+async def force_sync(db_path=None, provider=None):
+    return await perform_sync(db_path, sync_type="manual", provider=provider)
 
-        remote_data = await download_sync_file(dbx)
 
-        if not remote_data:
-            result = await upload_sync_file(dbx, db_path)
-            await db.log_sync("manual", "uploaded", result.get("message", "Данные загружены"),
-                             calculate_db_hash(db_path))
-            return {"action": "uploaded", "message": "Данные загружены в облако"}
-
-        merge_result = await merge_databases_from_zip(db_path, remote_data)
-
-        state = load_sync_state()
-        state["last_sync_time"] = time.time()
-        state["local_hash"] = calculate_db_hash(db_path)
-        save_sync_state(state)
-
-        result = await upload_sync_file(dbx, db_path)
-
-        if merge_result and not merge_result.get("error"):
-            ins = merge_result['inserted']
-            upd = merge_result['updated']
-            del_count = merge_result.get('deleted', 0)
-            if ins == 0 and upd == 0 and del_count == 0:
-                msg = "Данные уже синхронизированы"
-            else:
-                parts = []
-                if ins > 0:
-                    parts.append(f"добавлено {ins}")
-                if upd > 0:
-                    parts.append(f"обновлено {upd}")
-                if del_count > 0:
-                    parts.append(f"удалено {del_count}")
-                msg = "Слияние: " + ", ".join(parts)
-        else:
-            err = merge_result.get("error", "") if merge_result else ""
-            msg = "Слияние выполнено" + (f" ({err})" if err else "")
-
-        await db.log_sync("manual", "synced", msg, calculate_db_hash(db_path))
-        return {"action": "synced", "message": msg}
-
-    except Exception as e:
-        await db.log_sync("manual", "error", str(e))
-        return {"action": "error", "message": f"Ошибка синхронизации: {e}"}
+async def overwrite_cloud(db_path=None, provider=None):
+    return await perform_sync(db_path, force_upload=True, sync_type="manual_overwrite", provider=provider)
 
 
 async def backup_to_dropbox(db_path=None):
-    db_path = db_path or db.DATABASE_PATH
-    try:
-        dbx = await get_dropbox_client(db_path)
-        if not dbx:
-            return {"status": "skipped", "message": "Dropbox не подключён"}
+    # Backward-compatible: scheduled backup uploads via active provider (defaults to dropbox).
+    provider = get_active_provider(_get_app_path())
+    result = await perform_sync(db_path, force_upload=True, sync_type="backup", provider=provider)
+    if result.get("action") == "none":
+        return {"status": "skipped", "message": result.get("message", f"{provider_title(provider)} не подключён")}
+    if result.get("action") in ("error", "conflict"):
+        return {"status": "error", "message": result.get("message", "Ошибка синхронизации")}
+    return {"status": "success", "message": result.get("message", "Данные загружены в облако")}
 
-        result = await upload_sync_file(dbx, db_path)
-        await db.log_sync("backup", result.get("status", "success"),
-                         result.get("message", "Бэкап создан"),
-                         calculate_db_hash(db_path))
-        return result
+
+async def delete_cloud_copy(provider=None):
+    provider = provider or get_active_provider(_get_app_path())
+    backend = await get_backend(provider, _get_app_path())
+    if not backend or not backend.is_connected():
+        return {"status": "error", "message": f"{provider_title(provider)} не подключён"}
+    try:
+        ok = await backend.delete_remote()
+        if ok:
+            state = await db.get_provider_state(provider)
+            state.update({"remote_id": None, "remote_rev": None, "remote_hash": None, "remote_modified": None})
+            await db.save_provider_state(state)
+        return {"status": "success" if ok else "error", "message": "Облачная копия удалена" if ok else "Не удалось удалить облачную копию"}
     except Exception as e:
-        await db.log_sync("backup", "error", str(e))
         return {"status": "error", "message": str(e)}
+
+
+async def disconnect_provider(provider):
+    if provider == "dropbox":
+        await db.delete_dropbox_tokens()
+    elif provider == "webdav":
+        from sync_config import load_sync_config, save_sync_config
+        cfg = load_sync_config(_get_app_path())
+        cfg["webdav_password"] = ""
+        save_sync_config(cfg, _get_app_path())
+    elif provider == "folder":
+        from sync_config import load_sync_config, save_sync_config
+        cfg = load_sync_config(_get_app_path())
+        cfg["folder_path"] = ""
+        save_sync_config(cfg, _get_app_path())
+    return {"status": "disconnected"}
+
+
+def set_active_provider(provider):
+    return _set_active_provider(provider, _get_app_path())
+
+
+async def get_provider_states():
+    active = get_active_provider(_get_app_path())
+    cfg = load_sync_config(_get_app_path())
+    states = {}
+    for p in ("dropbox", "webdav", "folder", "wifi"):
+        st = await db.get_provider_state(p)
+        connected = False
+        label = None
+        if p == "dropbox":
+            tokens = await db.get_dropbox_tokens()
+            connected = tokens is not None
+            label = (tokens or {}).get("account_name")
+        elif p == "webdav":
+            connected = bool((cfg.get("webdav_url") or "").strip())
+            label = (cfg.get("webdav_url") or "").strip() or None
+        elif p == "folder":
+            connected = bool((cfg.get("folder_path") or "").strip())
+            label = (cfg.get("folder_path") or "").strip() or None
+        states[p] = {
+            "provider": p,
+            "title": provider_title(p),
+            "active": p == active,
+            "connected": connected,
+            "account_name": label or st.get("account_name"),
+            "vault_id": st.get("vault_id"),
+            "remote_id": st.get("remote_id"),
+            "remote_rev": st.get("remote_rev"),
+            "last_sync_time": st.get("last_sync_time"),
+            "local_fingerprint": st.get("local_fingerprint"),
+            "available": p != "wifi",
+        }
+    return {"active": active, "providers": states, "config": {
+        "webdav_url": cfg.get("webdav_url", ""),
+        "webdav_username": cfg.get("webdav_username", ""),
+        "webdav_password_set": bool(cfg.get("webdav_password")),
+        "folder_path": cfg.get("folder_path", ""),
+    }}
 
 
 async def get_backup_status():
