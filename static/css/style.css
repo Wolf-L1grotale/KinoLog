@@ -52,6 +52,7 @@ header .subtitle {
 
 nav {
     display: flex;
+    flex-wrap: wrap;
     justify-content: center;
     gap: 20px;
     margin-bottom: 30px;
@@ -970,6 +971,16 @@ footer {
 }
 
 @media (max-width: 768px) {
+    nav {
+        gap: 8px;
+        margin-bottom: 20px;
+    }
+
+    .nav-link {
+        padding: 8px 12px;
+        font-size: 0.9rem;
+    }
+
     .title-content {
         flex-direction: column;
         align-items: center;
